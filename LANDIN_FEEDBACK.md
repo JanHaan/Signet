@@ -12,3 +12,8 @@ Notes on Landin / `refine` ergonomics and missing capabilities encountered while
 - **Workaround:** Place the `.signet.caps` manifest in a small companion Landin file (`hello_caps.ldn`) and route its `.rodata` into `.signet.caps` (`PT_SIGNET_CAPS`) via `user.ld`.
 - **Desired:** Once freestanding `arm64` exists (or for any freestanding build), allow `link(section: ..., align: ..., keep)` so `.signet.caps` manifests can live directly inside each app's main `.ldn` file.
 
+## 3. ELF support in the Landin standard library
+- **Current state:** Signet's ELF64 loader (`spawn_elf_manifest`) manually decodes ELF64 header fields, program headers (`PT_LOAD`, `PT_SIGNET_CAPS`), and byte offsets with raw `read_u16`/`read_u32`/`read_u64`.
+- **Desired:** First-class ELF (ELF64/ELF32) parsing/inspection support in Landin's standard library (headers, program headers, sections, custom OS-specific segments like `.signet.caps`, usable in both hosted and freestanding builds).
+
+
