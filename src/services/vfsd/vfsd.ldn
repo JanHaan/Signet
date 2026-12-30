@@ -1278,6 +1278,67 @@ public app_main: (ipc_buf: u64) -> none =
             end if
         end if
 
+        -- OP_REMOVE: mr1=path_len, mr2=expect_dir (0=rm file, 1=rmdir empty dir), payload=<path>
+        if op == ipc.op_remove then
+            if (badge & ipc.cap_right_wo) == 0 then
+                rep_st = ipc.status_perm_denied
+            else
+                plen := arg1
+                expect_dir := arg2
+                if plen == 0 or plen > max_path_len or plen > recv_bytes then
+                    rep_st = ipc.status_invalid_op
+                else
+                    idx := resolve_path_in(tree_vaddr, payload, plen)
+                    if idx < max_kv_entries then
+                        e := tree_vaddr + (idx * kv_stride)
+                        qid := sel4.read_u64(e + kv_qid)
+                        kind := sel4.read_u64(e + kv_aux2)
+                        mut can_remove := false
+                        if expect_dir == 0 and kind == kind_file then
+                            can_remove = true
+                        end if
+                        if expect_dir == 1 and kind == kind_dir then
+                            -- Verify directory has no children
+                            mut has_child := false
+                            mut c: u64 = 0
+                            while c < max_kv_entries do
+                                ce := tree_vaddr + (c * kv_stride)
+                                if sel4.read_u64(ce + kv_tag) == ktag_ent and sel4.read_u64(ce + kv_aux1) == qid then
+                                    has_child = true
+                                end if
+                                c = c + 1
+                            end while
+                            if not has_child then
+                                can_remove = true
+                            end if
+                        end if
+                        if can_remove then
+                            sel4.write_u64(e + kv_tag, ktag_empty)
+                            -- Remove all Kdat, Kxattr, and Kup entries owned by `qid`
+                            mut i: u64 = 0
+                            while i < max_kv_entries do
+                                de := tree_vaddr + (i * kv_stride)
+                                dt := sel4.read_u64(de + kv_tag)
+                                if (dt == ktag_dat or dt == ktag_xattr or dt == ktag_up) and sel4.read_u64(de + kv_qid) == qid then
+                                    sel4.write_u64(de + kv_tag, ktag_empty)
+                                end if
+                                i = i + 1
+                            end while
+                            if gefs_commit(ipc_buf, sb_state, disk_ok) then
+                                rep_st = ipc.status_ok
+                            else
+                                rep_st = ipc.status_io_err
+                            end if
+                        else
+                            rep_st = ipc.status_invalid_op
+                        end if
+                    else
+                        rep_st = ipc.status_not_found
+                    end if
+                end if
+            end if
+        end if
+
         -- OP_GC
         if op == ipc.op_gc then
             if (badge & ipc.cap_right_wo) == 0 then

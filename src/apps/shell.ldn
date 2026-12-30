@@ -157,6 +157,45 @@ shell_mkdir: (ipc_buf: u64, args_addr: u64, args_len: u64) -> none =
     end if
 end shell_mkdir
 
+-- Remove a file (`expect_dir = 0`, `rm`) or empty directory (`expect_dir = 1`, `rmdir`).
+shell_remove: (ipc_buf: u64, args_addr: u64, args_len: u64, expect_dir: u64) -> none =
+    if args_len == 0 or args_len > 96 then
+        if expect_dir == 1 then
+            ipc.console_write(ipc_buf, cap_console, "usage: rmdir <dir>\n")
+        else
+            ipc.console_write(ipc_buf, cap_console, "usage: rm <file>\n")
+        end if
+        return
+    end if
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    payload := ipc_buf + ipc.payload_offset
+    mut i: u64 = 0
+    while i < args_len do
+        sel4.write_u8(payload + i, sel4.read_u8(args_addr + i))
+        i = i + 1
+    end while
+    tag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(args_len))
+    sel4.syscall_raw(sel4.sys_call, cap_vfs_rw, tag, ipc.op_remove, args_len, expect_dir, 0, scratch)
+    st := sel4.read_u64(scratch + 16)
+    if st == ipc.status_ok then
+        if expect_dir == 1 then
+            ipc.console_write(ipc_buf, cap_console, "rmdir ok\n")
+        else
+            ipc.console_write(ipc_buf, cap_console, "rm ok\n")
+        end if
+    else
+        if st == ipc.status_not_found then
+            ipc.console_write(ipc_buf, cap_console, "not found\n")
+        else
+            if expect_dir == 1 then
+                ipc.console_write(ipc_buf, cap_console, "rmdir error (not empty or not a directory)\n")
+            else
+                ipc.console_write(ipc_buf, cap_console, "rm error (is a directory?)\n")
+            end if
+        end if
+    end if
+end shell_remove
+
 -- Copy a file (including multi-block > 1 KiB files!) between `/host` (9pd) and `/` (gefs).
 -- Usage: `cp <src> <dst>` (prefix `/host/` targets `cap_ninep`; otherwise `cap_vfs_rw`).
 shell_cp: (ipc_buf: u64, args_addr: u64, args_len: u64) -> none =
@@ -633,6 +672,8 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
     if ipc.buf_starts_with(line_buf, line_len, "help") then
         ipc.console_write(ipc_buf, cap_console, "  ls [dir]                list gefs files/directories\n")
         ipc.console_write(ipc_buf, cap_console, "  mkdir <dir>             create hierarchical gefs directory (Kup)\n")
+        ipc.console_write(ipc_buf, cap_console, "  rm <file>               remove file from gefs (reclaimable via fsgc)\n")
+        ipc.console_write(ipc_buf, cap_console, "  rmdir <dir>             remove empty directory from gefs\n")
         ipc.console_write(ipc_buf, cap_console, "  cp <src> <dst>          copy files (/host/<f> <-> gefs multi-block)\n")
         ipc.console_write(ipc_buf, cap_console, "  fsstat                  gefs CoW B-tree generation & telemetry\n")
         ipc.console_write(ipc_buf, cap_console, "  fsgc                    run gefs mark-and-sweep dead-block GC\n")
@@ -717,6 +758,16 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
 
     if ipc.buf_starts_with(line_buf, line_len, "mkdir ") then
         shell_mkdir(ipc_buf, line_buf + 6, line_len - 6)
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "rmdir ") then
+        shell_remove(ipc_buf, line_buf + 6, line_len - 6, 1)
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "rm ") then
+        shell_remove(ipc_buf, line_buf + 3, line_len - 3, 0)
         return
     end if
 

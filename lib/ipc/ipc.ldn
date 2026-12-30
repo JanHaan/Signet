@@ -61,6 +61,9 @@ public op_snap_rollback: u64 = 14
 --- Run `gefs` mark-and-sweep dead-block GC (`GC`) and rebuild the free-block bitmap.
 public op_gc: u64 = 15
 
+--- Remove a file (`mr2 = 0`) or empty directory (`mr2 = 1`) from `gefs` (`REMOVE`).
+public op_remove: u64 = 20
+
 -- ============================================================================
 -- procmgr Extension Opcodes & Built-In App IDs
 -- ============================================================================
