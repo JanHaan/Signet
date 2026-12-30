@@ -32,11 +32,29 @@ cap_init_vspace: u64 = 3
 
 rights_all: u64 = 15
 rights_rw: u64 = 3
+vm_attr_device: u64 = 0
 vm_attr_default: u64 = 3
 
 sel4_no_error: u64 = 0
 sel4_invalid_cap: u64 = 2
 sel4_failed_lookup: u64 = 6
+
+-- Landin-OS 8-op Capability Protocol (docs/SYSCALLS.md)
+op_walk: u64 = 1
+op_open: u64 = 2
+op_read: u64 = 3
+op_write: u64 = 4
+op_stat: u64 = 5
+op_list: u64 = 6
+op_create: u64 = 7
+op_close: u64 = 8
+
+status_ok: u64 = 0
+status_invalid_op: u64 = 1
+status_would_block: u64 = 4
+
+pl011_paddr: u64 = 0x09000000
+pl011_vaddr: u64 = 0x30000000
 
 -- ============================================================================
 -- Low-level Memory & Debug Console Primitives
@@ -74,6 +92,30 @@ read_u8: (ptr_addr: u64) -> (val: u8) =
     )
     val = u8(raw & 0xFF)
 end read_u8
+
+write_u8: (ptr_addr: u64, val: u8) -> none =
+    assembler.block(
+        "strb {v}, [{p}]",
+        in p: u64 at general = ptr_addr,
+        in v: u32 at general = u32(val)
+    )
+end write_u8
+
+mmio_read_u32: (ptr_addr: u64) -> (val: u32) =
+    val = assembler.block(
+        "ldr {res}, [{p}]\ndsb sy",
+        out res: u32 at general,
+        in p: u64 at general = ptr_addr
+    )
+end mmio_read_u32
+
+mmio_write_u32: (ptr_addr: u64, val: u32) -> none =
+    assembler.block(
+        "dsb sy\nstr {v}, [{p}]\ndsb sy",
+        in p: u64 at general = ptr_addr,
+        in v: u32 at general = val
+    )
+end mmio_write_u32
 
 debug_print: (s: []u8) -> none =
     mut i: usize = 0
@@ -192,10 +234,10 @@ sel4_arm_page_table_map: (ipc_buf: u64, pt: u64, vspace: u64, vaddr: u64) -> (er
     err = sel4_invoke(ipc_buf, pt, tag, vaddr, vm_attr_default, 0, 0)
 end sel4_arm_page_table_map
 
-sel4_arm_page_map: (ipc_buf: u64, frame: u64, vspace: u64, vaddr: u64, rights: u64) -> (err: u64) =
+sel4_arm_page_map: (ipc_buf: u64, frame: u64, vspace: u64, vaddr: u64, rights: u64, attr: u64) -> (err: u64) =
     ipc_set_cap(ipc_buf, 0, vspace)
     tag := msg_info_new(inv_arm_page_map, 0, 1, 3)
-    err = sel4_invoke(ipc_buf, frame, tag, vaddr, rights, vm_attr_default, 0)
+    err = sel4_invoke(ipc_buf, frame, tag, vaddr, rights, attr, 0)
 end sel4_arm_page_map
 
 sel4_tcb_configure: (ipc_buf: u64, tcb: u64, fault_ep: u64, cspace_root: u64, cspace_data: u64, vspace_root: u64, buffer_vaddr: u64, buffer_frame: u64) -> (err: u64) =
@@ -248,9 +290,9 @@ alloc_object: (st: u64, obj_type: u64, size_bits: u64) -> (cap: u64) =
 end alloc_object
 
 -- Map a 4 KiB frame into vspace at vaddr, allocating missing page table levels
-map_page: (st: u64, vspace: u64, frame: u64, vaddr: u64, rights: u64) -> (err: u64) =
+map_page_attr: (st: u64, vspace: u64, frame: u64, vaddr: u64, rights: u64, attr: u64) -> (err: u64) =
     ipc_buf := read_u64(st + 0)
-    err = sel4_arm_page_map(ipc_buf, frame, vspace, vaddr, rights)
+    err = sel4_arm_page_map(ipc_buf, frame, vspace, vaddr, rights, attr)
     mut tries: u64 = 0
     while err == sel4_failed_lookup and tries < 4 do
         pt := alloc_object(st, obj_page_table, 12)
@@ -261,10 +303,150 @@ map_page: (st: u64, vspace: u64, frame: u64, vaddr: u64, rights: u64) -> (err: u
             debug_print("\n")
             return
         end if
-        err = sel4_arm_page_map(ipc_buf, frame, vspace, vaddr, rights)
+        err = sel4_arm_page_map(ipc_buf, frame, vspace, vaddr, rights, attr)
         tries = tries + 1
     end while
+end map_page_attr
+
+map_page: (st: u64, vspace: u64, frame: u64, vaddr: u64, rights: u64) -> (err: u64) =
+    err = map_page_attr(st, vspace, frame, vaddr, rights, vm_attr_default)
 end map_page
+
+-- ============================================================================
+-- Phase 2: Isolated PL011 UART Driver (uartd) speaking 8-op Capability Protocol
+-- ============================================================================
+
+pl011_putc: (ch: u8) -> none =
+    -- Wait while UARTFR (offset 0x18) bit 5 (TXFF) is set
+    while (mmio_read_u32(pl011_vaddr + 0x18) & 0x20) <> 0 do
+    end while
+    mmio_write_u32(pl011_vaddr + 0x00, u32(ch))
+end pl011_putc
+
+link(symbol: "uartd_entry")
+public uartd_entry: (ipc_buf: u64) -> none =
+    scratch := ipc_buf + 0x800
+    -- Inline payload in IPCBuffer starts at msg[4] (offset 8 + 4*8 = 40)
+    payload_base := ipc_buf + 40
+
+    -- First receive on slot 1 (uart_ep)
+    sel4_syscall_raw(sys_recv, 1, 0, 0, 0, 0, 0, scratch)
+    while true do
+        op := read_u64(scratch + 16)
+        arg1 := read_u64(scratch + 24)
+        arg2 := read_u64(scratch + 32)
+
+        mut rep_status: u64 = status_invalid_op
+        mut rep_mr1: u64 = 0
+        mut rep_mr2: u64 = 0
+        mut rep_len: u64 = 2
+
+        if op == op_write then
+            -- mr1 = offset (ignored), mr2 = len, inline bytes at msg[4..]
+            mut n: u64 = arg2
+            if n > 896 then
+                n = 896
+            end if
+            mut i: u64 = 0
+            while i < n do
+                pl011_putc(read_u8(payload_base + i))
+                i = i + 1
+            end while
+            rep_status = status_ok
+            rep_mr1 = n
+        end if
+        if op == op_read then
+            -- mr1 = offset, mr2 = max_len
+            mut max_n: u64 = arg2
+            if max_n > 896 then
+                max_n = 896
+            end if
+            mut count: u64 = 0
+            while count < max_n and (mmio_read_u32(pl011_vaddr + 0x18) & 0x10) == 0 do
+                ch := u8(mmio_read_u32(pl011_vaddr + 0x00) & 0xFF)
+                write_u8(payload_base + count, ch)
+                count = count + 1
+            end while
+            if count == 0 then
+                rep_status = status_would_block
+            else
+                rep_status = status_ok
+                rep_mr1 = count
+                rep_len = 4 + ((count + 7) / 8)
+            end if
+        end if
+        if op == op_stat then
+            rep_status = status_ok
+            rep_mr1 = 3 -- kind = device
+            rep_mr2 = 0 -- size = 0
+            rep_len = 3
+        end if
+
+        reply_tag := msg_info_new(0, 0, 0, rep_len)
+        sel4_syscall_raw(sys_reply_recv, 1, reply_tag, rep_status, rep_mr1, rep_mr2, 0, scratch)
+    end while
+end uartd_entry
+
+get_uartd_addr: () -> (fn_addr: u64) =
+    fn_addr = assembler.block(
+        "adrp {r}, uartd_entry\nadd {r}, {r}, :lo12:uartd_entry",
+        out r: u64 at general
+    )
+end get_uartd_addr
+
+-- Client helper: write a string via OP_WRITE on a console_ep capability
+console_write: (ipc_buf: u64, console_cap: u64, s: []u8) -> none =
+    scratch := ipc_buf + 0x800
+    payload_base := ipc_buf + 40
+    n := u64(lenof s)
+    mut i: u64 = 0
+    while i < n do
+        write_u8(payload_base + i, s[usize(i)])
+        i = i + 1
+    end while
+    msg_words := 4 + ((n + 7) / 8)
+    tag := msg_info_new(0, 0, 0, msg_words)
+    sel4_syscall_raw(sys_call, console_cap, tag, op_write, 0, n, 0, scratch)
+end console_write
+
+-- Find and retype a 4 KiB device MMIO frame at target_paddr from BootInfo
+alloc_device_frame: (st: u64, bi: u64, target_paddr: u64) -> (frame_cap: u64) =
+    ipc_buf := read_u64(st + 0)
+    ut_start := read_u64(bi + 0x98)
+    ut_end := read_u64(bi + 0xA0)
+    ut_count := ut_end - ut_start
+    ut_list_base := bi + 0xA8
+    frame_cap = 0
+
+    mut i: u64 = 0
+    while i < ut_count do
+        desc := ut_list_base + (i * 16)
+        paddr := read_u64(desc)
+        size_bits := u64(read_u8(desc + 8))
+        is_device := read_u8(desc + 9)
+        size := u64(1) << size_bits
+        if is_device <> 0 and target_paddr >= paddr and target_paddr < (paddr + size) then
+            ut_cap := ut_start + i
+            -- Advance untyped cursor to target_paddr if paddr < target_paddr
+            mut cur := paddr
+            while cur < target_paddr do
+                skip := alloc_slot(st)
+                _ = sel4_untyped_retype(ipc_buf, ut_cap, obj_small_page, 12, cap_init_cnode, 0, 0, skip, 1)
+                cur = cur + 4096
+            end while
+            frame_cap = alloc_slot(st)
+            err := sel4_untyped_retype(ipc_buf, ut_cap, obj_small_page, 12, cap_init_cnode, 0, 0, frame_cap, 1)
+            if err <> sel4_no_error then
+                debug_print("[ERR] alloc_device_frame retype failed: ")
+                debug_print_dec(err)
+                debug_print("\n")
+                frame_cap = 0
+            end if
+            return
+        end if
+        i = i + 1
+    end while
+end alloc_device_frame
 
 -- ============================================================================
 -- Isolated Child Processes: pong and ping
@@ -521,6 +703,29 @@ public root_main: (bi: u64) -> none =
     scratch := ipc_buf + 0x800
     sel4_syscall_raw(sys_recv, done_ep, 0, 0, 0, 0, 0, scratch)
     debug_print("\n[root] Phase 1 complete: VSpace mapping, CSpace isolation & ping-pong IPC verified!\n")
+
+    -- 7. Phase 2: Map PL011 MMIO (0x09000000) and spawn isolated uartd
+    debug_print("\n[root] Phase 2: starting isolated PL011 driver (uartd)...\n")
+    pl011_frame := alloc_device_frame(st, bi, pl011_paddr)
+    if pl011_frame == 0 then
+        debug_print("[ERR] PL011 device untyped not found!\n")
+    else
+        uerr := map_page_attr(st, cap_init_vspace, pl011_frame, pl011_vaddr, rights_rw, vm_attr_device)
+        if uerr <> sel4_no_error then
+            debug_print("[ERR] PL011 map failed: ")
+            debug_print_dec(uerr)
+            debug_print("\n")
+        else
+            uart_ep := alloc_object(st, obj_endpoint, 4)
+            uart_cnode := alloc_object(st, obj_cnode, 4)
+            _ = sel4_cnode_mint(ipc_buf, uart_cnode, 1, 4, cap_init_cnode, uart_ep, 64, rights_all, 0)
+            _ = spawn_child(st, get_uartd_addr(), uart_cnode, 4)
+
+            -- Talk to uartd using our 8-op Capability Protocol (OP_WRITE)!
+            console_write(ipc_buf, uart_ep, "[uartd] HELLO FROM ISOLATED PL011 MMIO DRIVER (via OP_WRITE IPC)!\n")
+            console_write(ipc_buf, uart_ep, "[uartd] Zero kernel DebugPutChar calls used for these lines.\n")
+        end if
+    end if
 
     while true do
     end while
