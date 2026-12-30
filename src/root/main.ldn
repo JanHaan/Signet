@@ -68,6 +68,7 @@ st_last_cnode: u64 = 104
 st_active_ut: u64 = 112 -- current untyped used by `alloc_object` (main ram_ut or child slab)
 st_active_pid: u64 = 120 -- 0 = core service (not tracked in slab), 1..8 = dynamic proc slot
 st_irq_ntfn: u64 = 128 -- optional IRQ Notification cap passed to `load_elf_manifest`
+st_blk_badge: u64 = 136 -- badge minted on `blk_ep` (0x10 = sring-capable vfsd, 0 = legacy RPC)
 
 -- Pool page (`pool_vaddr`, 4 KiB):
 --   +0x000..+0x3FF  global free CSlot stack (up to 120 CSlots)
@@ -317,7 +318,8 @@ load_elf_manifest: (st: u64, elf_base: u64, service_ep: u64, irq_cap: u64, uart_
                             check_err("mint_procmgr", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, procmgr_ep, sel4.cspace_depth_root, sel4.rights_call, 0))
                         end if
                         if cap_id == ipc.cap_id_blk and blk_ep <> 0 then
-                            check_err("mint_blk", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, blk_ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                            blk_badge := sel4.read_u64(st + st_blk_badge)
+                            check_err("mint_blk", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, blk_ep, sel4.cspace_depth_root, sel4.rights_call, blk_badge))
                         end if
                         if cap_id == ipc.cap_id_service_ep and service_ep <> 0 then
                             check_err("mint_srv_ep", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, service_ep, sel4.cspace_depth_root, sel4.rights_read, 0))
@@ -329,7 +331,7 @@ load_elf_manifest: (st: u64, elf_base: u64, service_ep: u64, irq_cap: u64, uart_
                             check_err("mint_self_cn", sel4.cnode_copy(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, cnode_cap, sel4.cspace_depth_root, sel4.rights_all))
                         end if
                         if cap_id == ipc.cap_id_ninep and ninep_ep <> 0 then
-                            check_err("mint_ninep", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ninep_ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                            check_err("mint_ninep", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ninep_ep, sel4.cspace_depth_root, sel4.rights_call, req_rights))
                         end if
                         if cap_id == ipc.cap_id_irq_ntfn then
                             ntfn_cap := sel4.read_u64(st + st_irq_ntfn)
@@ -759,7 +761,9 @@ public root_main: (bi: u64) -> none =
     end if
 
     -- 3. Boot standalone `vfsd.elf` (`gefs`-style CoW B-tree + `Kxattr` + `Ksnap` + `sring`)
+    sel4.write_u64(st + st_blk_badge, 0x10) -- grant `sring` kick right exclusively to `vfsd.elf`
     t_vfs := load_elf_manifest(st, vfsd_elf, vfs_ep, 0, 0, 0, 0, blk_ep, 0, 0, 0, 0, 0, false)
+    sel4.write_u64(st + st_blk_badge, 0)
     vfs_vs := sel4.read_u64(st + st_last_vspace)
     mut p: u64 = 0
     while p < vfs_pages do

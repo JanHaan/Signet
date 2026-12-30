@@ -72,6 +72,7 @@ public app_main: (ipc_buf: u64) -> none =
 
     -- Load existing file contents via VFS capability (slot 2).
     mut doc_len: u64 = 0
+    mut truncated := false
     if name_len > 0 then
         mut i: u64 = 0
         while i < name_len do
@@ -82,13 +83,20 @@ public app_main: (ipc_buf: u64) -> none =
         sel4.syscall_raw(sel4.sys_call, cap_vfs, rtag, ipc.op_read, name_len, 0, 0, scratch)
         rst := sel4.read_u64(scratch + 16)
         rn := sel4.read_u64(scratch + 24)
+        total_sz := sel4.read_u64(scratch + 32)
         if rst == ipc.status_ok then
+            if total_sz > max_load_len or rn > max_load_len then
+                truncated = true
+            end if
             mut k: u64 = 0
             while k < rn and k < max_load_len do
                 sel4.write_u8(doc_buf + k, sel4.read_u8(payload + k))
                 k = k + 1
             end while
             doc_len = k
+            if truncated then
+                ipc.console_write(ipc_buf, cap_console, "[edit.elf] file > 750 B: opened read-only to prevent truncation\n")
+            end if
             ipc.console_write(ipc_buf, cap_console, "--- loaded ---\n")
             ipc.console_write_buf(ipc_buf, cap_console, doc_buf, doc_len)
             ipc.console_write(ipc_buf, cap_console, "--------------\n")
@@ -117,29 +125,33 @@ public app_main: (ipc_buf: u64) -> none =
                 ipc.console_write(ipc_buf, cap_console, "(cleared)\n")
             end if
             if cmd == ascii_w then
-                -- VFS OP_WRITE payload format: `<name_bytes><data_bytes>`,
-                -- mr1 = name_len, mr2 = data_len.
-                mut i: u64 = 0
-                while i < name_len do
-                    sel4.write_u8(payload + i, sel4.read_u8(name_buf + i))
-                    i = i + 1
-                end while
-                mut j: u64 = 0
-                while j < doc_len and (name_len + j) < max_write_total do
-                    sel4.write_u8(payload + name_len + j, sel4.read_u8(doc_buf + j))
-                    j = j + 1
-                end while
-                total := name_len + j
-                wtag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(total))
-                sel4.syscall_raw(sel4.sys_call, cap_vfs, wtag, ipc.op_write, name_len, j, 0, scratch)
-                wst := sel4.read_u64(scratch + 16)
-                if wst == ipc.status_ok then
-                    ipc.console_write(ipc_buf, cap_console, "saved!\n")
+                if truncated then
+                    ipc.console_write(ipc_buf, cap_console, "ERR_TRUNCATED (refusing to overwrite > 750 B file)\n")
                 else
-                    if wst == ipc.status_perm_denied then
-                        ipc.console_write(ipc_buf, cap_console, "ERR_PERM_DENIED (VFS cap attenuated to RO!)\n")
+                    -- VFS OP_WRITE payload format: `<name_bytes><data_bytes>`,
+                    -- mr1 = name_len, mr2 = data_len.
+                    mut i: u64 = 0
+                    while i < name_len do
+                        sel4.write_u8(payload + i, sel4.read_u8(name_buf + i))
+                        i = i + 1
+                    end while
+                    mut j: u64 = 0
+                    while j < doc_len and (name_len + j) < max_write_total do
+                        sel4.write_u8(payload + name_len + j, sel4.read_u8(doc_buf + j))
+                        j = j + 1
+                    end while
+                    total := name_len + j
+                    wtag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(total))
+                    sel4.syscall_raw(sel4.sys_call, cap_vfs, wtag, ipc.op_write, name_len, j, 0, scratch)
+                    wst := sel4.read_u64(scratch + 16)
+                    if wst == ipc.status_ok then
+                        ipc.console_write(ipc_buf, cap_console, "saved!\n")
                     else
-                        ipc.console_write(ipc_buf, cap_console, "save failed\n")
+                        if wst == ipc.status_perm_denied then
+                            ipc.console_write(ipc_buf, cap_console, "ERR_PERM_DENIED (VFS cap attenuated to RO!)\n")
+                        else
+                            ipc.console_write(ipc_buf, cap_console, "save failed\n")
+                        end if
                     end if
                 end if
             end if

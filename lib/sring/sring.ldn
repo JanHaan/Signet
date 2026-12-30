@@ -48,7 +48,7 @@ end init
 public sq_push: (base: u64, op: u64, arg0: u64, buf_off: u64, length: u64, user_data: u64) -> (ok: bool) =
     head := sel4.read_u32(base + off_sq_head)
     tail := sel4.read_u32(base + off_sq_tail)
-    if ((tail - head) & 0xFFFFFFFF) >= ring_entries then
+    if (((tail + 0x100000000) - head) & 0xFFFFFFFF) >= ring_entries then
         ok = false
         return
     end if
@@ -90,7 +90,7 @@ end sq_consume
 public cq_push: (base: u64, status: u64, length: u64, user_data: u64) -> (ok: bool) =
     head := sel4.read_u32(base + off_cq_head)
     tail := sel4.read_u32(base + off_cq_tail)
-    if ((tail - head) & 0xFFFFFFFF) >= ring_entries then
+    if (((tail + 0x100000000) - head) & 0xFFFFFFFF) >= ring_entries then
         ok = false
         return
     end if

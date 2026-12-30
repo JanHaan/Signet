@@ -12,11 +12,11 @@
 4. **Two-Plane Hybrid I/O:**
    - **Control Plane (Fuchsia/9P-inspired synchronous RPC):** `seL4_Call` over badged Endpoints speaking the Signet Capability Protocol (`WALK`, `OPEN`, `READ`, `WRITE`, `STAT`, `LIST`, `CREATE`, `CLOSE`, plus `gefs` extensions `SETXATTR`, `GETXATTR`, `SNAP`, `SNAP_LS`, `SNAP_READ`, `SNAP_ROLLBACK`, `GC`). All endpoints use least-privilege rights (`Write|GrantReply = 9` for clients, `Read = 2` for servers, `Write = 1` for completion senders).
    - **Data Plane (`sring` — `io_uring` / seL4 `sDDF` / WinNT IOCP-inspired):** Lock-free shared-memory Submission/Completion Queue rings (`lib/sring/sring.ldn`) paired with `seL4_Notification` doorbells and bound hardware IRQs (`seL4_TCB_BindNotification`, e.g. PL011 IRQ 33 in `uartd.elf`) for zero-CPU idle and batched I/O.
-5. **Strict Hardware Isolation:** All userland ELFs enforce **W^X** (`PT_LOAD` segment permissions mapped with `ExecuteNever` on data/stacks/IPC/MMIO and `ARMPageUnify_Instruction` on `.text`), zeroed frames, and badged `fault_ep` isolation so a faulting child is reaped cleanly without affecting the OS.
+5. **Strict Hardware Isolation & Trust Boundaries:** All userland ELFs enforce **W^X** (`PT_LOAD` segment permissions mapped with `ExecuteNever` on data/stacks/IPC/MMIO and `ARMPageUnify_Instruction` on `.text`), zeroed frames, badged `fault_ep` isolation, and per-client badged rights (`vfs_ep`, `ninep_ep`, and `blk_ep` `sring` kick right `0x10` granted exclusively to `vfsd.elf`). *Hardware platform note:* QEMU `virt` packs 8 VirtIO-MMIO slots per 4 KiB page and runs without an SMMU/IOMMU, so `blkd.elf` and `ninepd.elf` share the VirtIO-MMIO window and DMA trust domain on QEMU `virt`.
 6. **Three-Tier Storage Stack:**
    - **Boot `initrd`:** Standard **USTAR `tar`** archive embedded in the boot image (`uartd.elf`, `blkd.elf`, `ninepd.elf`, `vfsd.elf`, `shell.elf`, `edit.elf`, `hello.elf`).
-   - **Host Share (`/host`):** Isolated **`virtio-9p`** driver (`ninepd.elf`) speaking Plan 9 9P2000.L over VirtIO-MMIO v2 for live host file access in QEMU (`host-ls`, `host-cat`).
-   - **Persistent Disk (`/`):** **`gefs`-style CoW B-tree** running in `vfsd.elf` atop `blkd.elf` (`virtio-blk`) — alternating A/B atomic superblocks (sectors `0`/`1`), 64-bit FNV-1a checksummed blocks, unified tagged KV store (`Kent`, `Kxattr`, `Ksnap`), O(1) CoW snapshots (`snap`, `snap-ls`, `snap-cat`, `snap-rollback`), and mark-and-sweep dead-block GC (`fsgc`).
+   - **Host Share (`/host`):** Isolated IRQ-driven **`virtio-9p`** driver (`ninepd.elf`) speaking Plan 9 9P2000.L over VirtIO-MMIO v2 with badged RO/RW enforcement (`host-ls`, `host-cat`, bidirectional `cp`).
+   - **Persistent Disk (`/`):** **`gefs`-style CoW B-tree** running in `vfsd.elf` atop `blkd.elf` (`virtio-blk` over shared-memory `sring` + 4x VirtIO multi-descriptor batching + SPI IRQ) — alternating A/B atomic superblocks (magic `"GEFSSGN2"`, sectors `0`/`1`), 64-bit FNV-1a checksums covering superblocks, 8 KiB CoW tree roots, and 1 KiB `Kdat` extents, `VIRTIO_BLK_T_FLUSH` commit barriers, transactional in-RAM rollback on failure, and mark-and-sweep dead-block GC (`fsgc`) protecting active, snapshot, and alternate A/B recovery generations.
 
 ---
 
@@ -102,7 +102,7 @@ sequenceDiagram
 
 ## 4. `gefs`-Style CoW B-Tree + `Kxattr` + Dead-Block GC Storage Model
 
-Every persistent filesystem state in `vfsd.elf` lives in a **CoW B-tree** backed by alternating A/B atomic superblocks (sectors `0` & `1`, magic `"GEFSSGN1"`, 64-bit FNV-1a checksum) and a **mark-and-sweep live-block bitmap allocator** that protects both the active tree and all immutable `Ksnap` snapshots:
+Every persistent filesystem state in `vfsd.elf` lives in a **CoW B-tree** backed by alternating A/B atomic superblocks (sectors `0` & `1`, magic `"GEFSSGN2"`, 64-bit FNV-1a checksums covering superblocks, 8 KiB tree roots, and 1 KiB `Kdat` extents, plus `VIRTIO_BLK_T_FLUSH` barriers) and a **mark-and-sweep live-block bitmap allocator** that protects the active tree, the alternate valid A/B recovery generation, and all immutable `Ksnap` snapshots:
 
 | Key Tag | Key | Value | Status & Purpose |
 | :--- | :--- | :--- | :--- |

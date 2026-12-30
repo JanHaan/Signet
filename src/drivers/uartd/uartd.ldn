@@ -86,18 +86,10 @@ public app_main: (ipc_buf: u64) -> none =
             end if
         end while
 
-        -- If woken by hardware IRQ 33: clear UART interrupt, re-arm GIC, and wake any blocked reader!
+        -- If woken by hardware IRQ 33: clear UART interrupt and re-arm GIC
         if (badge & irq_badge_mask) <> 0 then
             sel4.mmio_write_u32(pl011_vaddr + pl011_reg_icr, pl011_irq_rx_rt)
             _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
-            if has_waiter and rx_head < rx_tail then
-                b := sel4.read_u8(rx_buf + (rx_head & rx_buf_mask))
-                rx_head = rx_head + 1
-                sel4.write_u8(payload, b)
-                wtag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(1))
-                sel4.syscall_raw(sel4.sys_send, cap_waiter_reply, wtag, ipc.status_ok, 1, 0, 0, scratch)
-                has_waiter = false
-            end if
         else
             -- Synchronous IPC request from a client
             recv_bytes := ipc.recv_payload_bytes(sel4.read_u64(scratch + 8))
@@ -159,14 +151,21 @@ public app_main: (ipc_buf: u64) -> none =
             end if
 
             if not defer_reply then
-                -- Save and reply cleanly (avoiding ReplyRecv when we might loop on IRQ)
                 rtag := sel4.msg_info_new(0, 0, 0, rep_len)
-                -- Note: ReplyRecv is safe here ONLY if we don't drop into IRQ;
-                -- using CNodeSaveCaller + Send or Reply is even simpler:
                 if sel4.cnode_save_caller(ipc_buf, cap_self_cnode, 5, cnode_depth) == sel4.no_error then
                     sel4.syscall_raw(sel4.sys_send, 5, rtag, rep_st, rep_mr1, 0, 0, scratch)
                 end if
             end if
+        end if
+
+        -- Always wake any blocked reader if RX bytes arrived (whether via IRQ or concurrent IPC)
+        if has_waiter and rx_head < rx_tail then
+            b := sel4.read_u8(rx_buf + (rx_head & rx_buf_mask))
+            rx_head = rx_head + 1
+            sel4.write_u8(payload, b)
+            wtag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(1))
+            sel4.syscall_raw(sel4.sys_send, cap_waiter_reply, wtag, ipc.status_ok, 1, 0, 0, scratch)
+            has_waiter = false
         end if
     end while
 end app_main
