@@ -1,0 +1,19 @@
+-- Declarative `.signet.caps` manifest for `ninepd.elf` (VirtIO-PCI 9P2000.L driver).
+--   slot 1 = SERVICE_EP (receive-only `ninep_ep`)
+--   slot 2 = IRQ        (IOAPIC PCI IRQ handler, if unshared)
+--   slot 3 = IRQ_NTFN   (IRQ Notification, `rights_read`)
+--   slot 4 = SELF_CNODE (own 16-slot CNode for saving reply cap across IOPort calls)
+--   slot 6 = IOPORT     (attenuated VirtIO-9P-PCI BAR0 I/O port range)
+link(symbol: "signet_caps_manifest")
+public signet_caps_manifest: [24]u32 = [
+    0x434E4753, 1, 5, 0,
+    1, 6, 1, 0,
+    2, 7, 3, 0,
+    3, 10, 1, 0,
+    4, 8, 3, 0,
+    6, 11, 3, 0
+]
+
+public main: () -> (code: i32) =
+    code = 0
+end main

@@ -54,6 +54,8 @@ run-x86_64: build-x86_64 $(DISK_IMG)
 		-nographic \
 		-drive file=$(DISK_IMG),if=none,format=raw,id=hd0 \
 		-device virtio-blk-pci,drive=hd0 \
+		-virtfs local,path=.,mount_tag=host0,security_model=none,id=host0 \
+		-device virtio-9p-pci,fsdev=host0,mount_tag=host0 \
 		-kernel $(KERNEL_X64) \
 		-initrd $(ROOT_X64)
 

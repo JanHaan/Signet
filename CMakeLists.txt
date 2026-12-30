@@ -113,12 +113,14 @@ endfunction()
 
 # Hardware drivers selected per platform; services & apps are 100% arch-independent
 if(SIGNET_ARCH STREQUAL "x86_64")
-    add_signet_app(uartd "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/uart16550")
-    add_signet_app(blkd  "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/virtio_pci_blk")
-    set(PLATFORM_INITRD_FILES uartd.elf blkd.elf)
+    add_signet_app(uartd  "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/uart16550")
+    add_signet_app(blkd   "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/virtio_pci_blk")
+    add_signet_app(ninepd "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/virtio_pci_9p")
+    set(PLATFORM_INITRD_FILES uartd.elf blkd.elf ninepd.elf)
     set(PLATFORM_INITRD_DEPS
         "${CMAKE_CURRENT_BINARY_DIR}/uartd.elf"
         "${CMAKE_CURRENT_BINARY_DIR}/blkd.elf"
+        "${CMAKE_CURRENT_BINARY_DIR}/ninepd.elf"
     )
 else()
     add_signet_app(uartd  "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/pl011")

@@ -13,7 +13,7 @@ Every driver, filesystem, and userland application runs in its own hardware-isol
 - **Isolated Hardware Drivers & Services (standalone W^X ELF64 binaries, organized by hardware device):**
   - `src/drivers/pl011` (`aarch64`) / `src/drivers/uart16550` (`x86_64`) — IRQ-driven serial console (`uartd.elf`) on GIC IRQ 33 / IOAPIC IRQ 4 with bound seL4 `Notification` (0% idle CPU).
   - `src/drivers/virtio_mmio_blk` (`aarch64`) / `src/drivers/virtio_pci_blk` (`x86_64`) — IRQ-driven VirtIO block driver (`blkd.elf`) with DMA, 4× multi-descriptor batching, and shared-memory `sring` VMO.
-  - `src/drivers/virtio_mmio_9p` (`aarch64`) — VirtIO-MMIO v2 Plan 9 `9P2000.L` driver (`ninepd.elf`) mounting a live host directory at `/host`.
+  - `src/drivers/virtio_mmio_9p` (`aarch64`) / `src/drivers/virtio_pci_9p` (`x86_64`) — VirtIO Plan 9 `9P2000.L` driver (`ninepd.elf`) mounting a live host directory at `/host`.
   - `src/services/vfsd` (arch-independent) — **`gefs`-style CoW B-tree** persistent filesystem atop `blkd.elf` + `sring`: alternating A/B atomic superblocks, 64-bit FNV-1a checksums, multi-block `Kdat` extents, hierarchical `Kup` directories, `Kxattr` extended attributes, O(1) `Ksnap` snapshots (`snap`, `snap-ls`, `snap-cat`, `snap-rollback`), and mark-and-sweep dead-block GC (`fsgc`).
 - **Isolated Userland Apps:**
   - `shell.elf` — Interactive shell with policy-attenuated launcher (`run --ro` / `run --rw`), concurrent background jobs (`run ... &`, `wait <job>`), bidirectional `cp` (`/host` ↔ `/`), and `gefs` snapshot/xattr/GC tools.
