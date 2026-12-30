@@ -1,7 +1,11 @@
 BUILD_DIR := build/sel4
 IMAGE     := $(BUILD_DIR)/images/landin_root-image-arm-qemu-arm-virt
 
-.PHONY: all configure build run clean
+BUILD_X64     := build/sel4-x86_64
+KERNEL_X64    := $(BUILD_X64)/images/kernel-x86_64-pc99
+ROOT_X64      := $(BUILD_X64)/images/landin_root-image-x86_64-pc99
+
+.PHONY: all configure build run configure-x86_64 build-x86_64 run-x86_64 clean
 
 all: build
 
@@ -13,6 +17,15 @@ build: $(BUILD_DIR)/build.ninja
 
 $(BUILD_DIR)/build.ninja: CMakeLists.txt
 	cmake -G Ninja -B $(BUILD_DIR) -S .
+
+configure-x86_64:
+	cmake -G Ninja -B $(BUILD_X64) -S . -DSIGNET_ARCH=x86_64 -DCROSS_COMPILER_PREFIX=x86_64-unknown-linux-gnu-
+
+build-x86_64: $(BUILD_X64)/build.ninja
+	ninja -C $(BUILD_X64)
+
+$(BUILD_X64)/build.ninja: CMakeLists.txt
+	cmake -G Ninja -B $(BUILD_X64) -S . -DSIGNET_ARCH=x86_64 -DCROSS_COMPILER_PREFIX=x86_64-unknown-linux-gnu-
 
 DISK_IMG  := build/disk.img
 
@@ -32,6 +45,15 @@ run: build $(DISK_IMG)
 		-virtfs local,path=.,mount_tag=host0,security_model=none,id=host0 \
 		-device virtio-9p-device,fsdev=host0,mount_tag=host0 \
 		-kernel $(IMAGE)
+
+run-x86_64: build-x86_64
+	qemu-system-x86_64 \
+		-machine pc \
+		-cpu max \
+		-m 512 \
+		-nographic \
+		-kernel $(KERNEL_X64) \
+		-initrd $(ROOT_X64)
 
 clean:
 	rm -rf build

@@ -44,18 +44,6 @@ ascii_p: u8 = 112
 ascii_q: u8 = 113
 ascii_w: u8 = 119
 
---- Naked ELF64 entry stub (`_start`).
---- Receives `ipc_buf` in `x0`, calls `app_main`, and halts if it returns.
-link(symbol: "_start")
-public extern(naked) user_start: () -> none =
-    assembler.block("""
-        bl app_main
-    1:
-        wfi
-        b 1b
-    """)
-end user_start
-
 --- Interactive editor entry point. Prompts for a filename, loads any existing
 --- contents from `cap_vfs`, runs the line/command loop, and signals `cap_done`.
 link(symbol: "app_main")

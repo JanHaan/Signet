@@ -1,0 +1,472 @@
+--  Signet Shared Library: Pure-Landin `x86_64` seL4 Kernel ABI & Object Wrappers.
+--
+--  Provides the exact same public API as `lib/sel4/sel4.ldn` (`aarch64`), verified
+--  against the configured `x86_64` (`pc99`) `libsel4` headers (`CONFIG_SYSCALL=1`,
+--  `CONFIG_HUGE_PAGE=1`, `CONFIG_KERNEL_MCS=0`).
+
+-- ============================================================================
+-- Syscall Numbers (x86_64 non-MCS)
+-- ============================================================================
+
+public sys_call: i64 = -1
+public sys_reply_recv: i64 = -2
+public sys_send: i64 = -3
+public sys_nbsend: i64 = -4
+public sys_recv: i64 = -5
+public sys_debug_put_char: i64 = -9
+
+-- ============================================================================
+-- seL4 Invocation Labels (verified from build/sel4-x86_64/seL4/generated/invocations_all.json)
+-- ============================================================================
+
+public inv_untyped_retype: u64 = 1
+public inv_tcb_write_registers: u64 = 3
+public inv_tcb_configure: u64 = 5
+public inv_tcb_set_priority: u64 = 6
+public inv_tcb_suspend: u64 = 11
+public inv_tcb_resume: u64 = 12
+public inv_tcb_bind_notification: u64 = 13
+public inv_cnode_revoke: u64 = 17
+public inv_cnode_delete: u64 = 18
+public inv_cnode_copy: u64 = 20
+public inv_cnode_mint: u64 = 21
+public inv_cnode_save_caller: u64 = 25
+public inv_irq_control_get: u64 = 26
+public inv_irq_handler_ack: u64 = 27
+public inv_irq_handler_set_notification: u64 = 28
+
+-- x86_64 4-level paging + ASID + IO Port invocations
+public inv_x86_pdpt_map: u64 = 33
+public inv_x86_pd_map: u64 = 35
+public inv_x86_pt_map: u64 = 37
+public inv_x86_page_map: u64 = 41
+public inv_x86_page_unmap: u64 = 42
+public inv_x86_asid_pool_assign: u64 = 46
+public inv_x86_ioport_control_issue: u64 = 47
+public inv_x86_ioport_in8: u64 = 48
+public inv_x86_ioport_out8: u64 = 51
+public inv_x86_irq_get_ioapic: u64 = 54
+
+-- ============================================================================
+-- Kernel Object Types & Size Bits (`x86_64` with `CONFIG_HUGE_PAGE=1`)
+-- ============================================================================
+
+public obj_untyped: u64 = 0
+public obj_tcb: u64 = 1
+public obj_endpoint: u64 = 2
+public obj_notification: u64 = 3
+public obj_cnode: u64 = 4
+public obj_x86_pdpt: u64 = 5
+public obj_x64_pml4: u64 = 6
+public obj_x86_4k: u64 = 8
+public obj_x86_pt: u64 = 10
+public obj_x86_pd: u64 = 11
+
+public obj_tcb_bits: u64 = 11
+public obj_endpoint_bits: u64 = 4
+public obj_notification_bits: u64 = 5
+public obj_page_table_bits: u64 = 12
+public obj_small_page_bits: u64 = 12
+public page_size: u64 = 4096
+
+-- ============================================================================
+-- Root Task Initial CSpace Slots, Rights, VM Attributes & Error Codes
+-- ============================================================================
+
+public cap_init_tcb: u64 = 1
+public cap_init_cnode: u64 = 2
+public cap_init_vspace: u64 = 3
+public cap_irq_control: u64 = 4
+public cap_asid_pool: u64 = 6
+public cap_ioport_control: u64 = 7
+
+public cspace_depth_root: u64 = 64
+public max_priority: u64 = 255
+public rights_write: u64 = 1
+public rights_read: u64 = 2
+public rights_rw: u64 = 3
+public rights_call: u64 = 9
+public rights_all: u64 = 15
+
+public vm_attr_default: u64 = 0 -- seL4_X86_Default_VMAttributes (WriteBack)
+public vm_attr_rw_xn: u64 = 0
+public vm_attr_device: u64 = 2  -- seL4_X86_CacheDisabled
+
+public no_error: u64 = 0
+public invalid_cap: u64 = 2
+public failed_lookup: u64 = 6
+
+public ipc_msg_offset: u64 = 8
+public ipc_caps_offset: u64 = 976
+public ipc_scratch_offset: u64 = 0x800
+
+ascii_zero: u8 = 48
+ascii_hex_alpha_base: u8 = 87
+
+-- ============================================================================
+-- Low-Level Memory, Barriers & Debug Console Primitives (`x86_64`)
+-- ============================================================================
+
+extern(c) link(symbol: "_sel4_x64_debug_put_char")
+x64_debug_put_char_raw: (ch: u64) -> none
+
+extern(c) link(symbol: "_sel4_x64_syscall_raw")
+x64_syscall_raw_abi: (sys: i64, dest: u64, info: u64, mr0: u64, mr1: u64, mr2: u64, mr3: u64, out_buf: u64) -> none
+
+public debug_put_char: (ch: u8) -> none =
+    x64_debug_put_char_raw(u64(ch))
+end debug_put_char
+
+public read_u64: (ptr_addr: u64) -> (val: u64) =
+    val = assembler.block(
+        "movq ({p}), {res}",
+        out res: u64 at general,
+        in p: u64 at general = ptr_addr
+    )
+end read_u64
+
+public write_u64: (ptr_addr: u64, val: u64) -> none =
+    assembler.block(
+        "movq {v}, ({p})",
+        in p: u64 at general = ptr_addr,
+        in v: u64 at general = val
+    )
+end write_u64
+
+public read_u32: (ptr_addr: u64) -> (val: u64) =
+    raw := assembler.block(
+        "movl ({p}), {res}",
+        out res: u32 at general,
+        in p: u64 at general = ptr_addr
+    )
+    val = u64(raw)
+end read_u32
+
+public write_u32: (ptr_addr: u64, val: u64) -> none =
+    assembler.block(
+        "movl {v}, ({p})",
+        in p: u64 at general = ptr_addr,
+        in v: u32 at general = u32(val & 0xFFFFFFFF)
+    )
+end write_u32
+
+public read_u16: (ptr_addr: u64) -> (val: u64) =
+    raw := assembler.block(
+        "movzwl ({p}), {res}",
+        out res: u32 at general,
+        in p: u64 at general = ptr_addr
+    )
+    val = u64(raw)
+end read_u16
+
+public write_u16: (ptr_addr: u64, val: u64) -> none =
+    assembler.block(
+        "movw {v}, ({p})",
+        in p: u64 at general = ptr_addr,
+        in v: u16 at general = u16(val & 0xFFFF)
+    )
+end write_u16
+
+public read_u8: (ptr_addr: u64) -> (val: u8) =
+    raw := assembler.block(
+        "movzbl ({p}), {res}",
+        out res: u32 at general,
+        in p: u64 at general = ptr_addr
+    )
+    val = u8(raw & 0xFF)
+end read_u8
+
+public write_u8: (ptr_addr: u64, val: u8) -> none =
+    assembler.block(
+        "movb {v}, ({p})",
+        in p: u64 at general = ptr_addr,
+        in v: u8 at general = val
+    )
+end write_u8
+
+public dsb_sy: () -> none =
+    assembler.block("mfence")
+end dsb_sy
+
+public mmio_read_u32: (ptr_addr: u64) -> (val: u32) =
+    val = assembler.block(
+        "movl ({p}), {res}\nmfence",
+        out res: u32 at general,
+        in p: u64 at general = ptr_addr
+    )
+end mmio_read_u32
+
+public mmio_write_u32: (ptr_addr: u64, val: u32) -> none =
+    assembler.block(
+        "mfence\nmovl {v}, ({p})\nmfence",
+        in p: u64 at general = ptr_addr,
+        in v: u32 at general = val
+    )
+end mmio_write_u32
+
+public mul_wrap: (a: u64, b: u64) -> (res: u64) =
+    res = assembler.block(
+        "imulq {y}, {x}",
+        in x: u64 at rax = a,
+        in y: u64 at general = b,
+        out r: u64 at rax
+    )
+end mul_wrap
+
+-- ============================================================================
+-- Debug Printing Utilities
+-- ============================================================================
+
+public debug_print: (s: []u8) -> none =
+    mut i: usize = 0
+    while i < lenof s do
+        debug_put_char(s[i])
+        i = i + 1
+    end while
+end debug_print
+
+public debug_print_hex: (val: u64) -> none =
+    debug_print("0x")
+    mut shift: u64 = 60
+    mut done := false
+    while not done do
+        nibble := u8((val >> shift) & 0xF)
+        if nibble < u8(10) then
+            debug_put_char(ascii_zero + nibble)
+        else
+            debug_put_char(ascii_hex_alpha_base + (nibble - u8(10)))
+        end if
+        if shift == 0 then
+            done = true
+        else
+            shift = shift - 4
+        end if
+    end while
+end debug_print_hex
+
+public debug_print_dec: (val: u64) -> none =
+    if val == 0 then
+        debug_put_char(ascii_zero)
+        return
+    end if
+    mut buf: [24]u8 = zeroed
+    mut n := val
+    mut count: usize = 0
+    while n > 0 do
+        buf[count] = ascii_zero + u8(n % 10)
+        count = count + 1
+        n = n / 10
+    end while
+    while count > 0 do
+        count = count - 1
+        debug_put_char(buf[count])
+    end while
+end debug_print_dec
+
+-- ============================================================================
+-- Core `x86_64` Syscall Engine (`CONFIG_SYSCALL=1`)
+-- ============================================================================
+
+public msg_info_new: (label: u64, caps_unwrapped: u64, extra_caps: u64, length: u64) -> (tag: u64) =
+    tag = (label << 12) | ((caps_unwrapped & 7) << 9) | ((extra_caps & 3) << 7) | (length & 127)
+end msg_info_new
+
+public msg_info_label: (tag: u64) -> (label: u64) =
+    label = tag >> 12
+end msg_info_label
+
+public msg_info_length: (tag: u64) -> (length: u64) =
+    length = tag & 127
+end msg_info_length
+
+public set_mr: (ipc_buf: u64, idx: u64, val: u64) -> none =
+    write_u64(ipc_buf + ipc_msg_offset + (idx * 8), val)
+end set_mr
+
+public set_cap: (ipc_buf: u64, idx: u64, cap: u64) -> none =
+    write_u64(ipc_buf + ipc_caps_offset + (idx * 8), cap)
+end set_cap
+
+--- Issue an `x86_64` seL4 syscall (`syscall` instruction).
+--- Stores `[out_badge, out_info, out_mr0, out_mr1, out_mr2, out_mr3]` at `out_buf`.
+public syscall_raw: (sys: i64, dest: u64, info: u64, mr0: u64, mr1: u64, mr2: u64, mr3: u64, out_buf: u64) -> none =
+    x64_syscall_raw_abi(sys, dest, info, mr0, mr1, mr2, mr3, out_buf)
+end syscall_raw
+
+-- ============================================================================
+-- seL4 Kernel Object Invocation Wrappers (`x86_64`)
+-- ============================================================================
+
+public untyped_retype: (ipc_buf: u64, ut: u64, obj_type: u64, size_bits: u64, root: u64, node_idx: u64, node_depth: u64, node_off: u64, num_objs: u64) -> (err: u64) =
+    set_cap(ipc_buf, 0, root)
+    set_mr(ipc_buf, 4, node_off)
+    set_mr(ipc_buf, 5, num_objs)
+    tag := msg_info_new(inv_untyped_retype, 0, 1, 6)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, ut, tag, obj_type, size_bits, node_idx, node_depth, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end untyped_retype
+
+public cnode_mint: (ipc_buf: u64, dest_root: u64, dest_idx: u64, dest_depth: u64, src_root: u64, src_idx: u64, src_depth: u64, rights: u64, badge: u64) -> (err: u64) =
+    set_cap(ipc_buf, 0, src_root)
+    set_mr(ipc_buf, 4, rights)
+    set_mr(ipc_buf, 5, badge)
+    tag := msg_info_new(inv_cnode_mint, 0, 1, 6)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, dest_root, tag, dest_idx, dest_depth, src_idx, src_depth, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end cnode_mint
+
+public cnode_copy: (ipc_buf: u64, dest_root: u64, dest_idx: u64, dest_depth: u64, src_root: u64, src_idx: u64, src_depth: u64, rights: u64) -> (err: u64) =
+    set_cap(ipc_buf, 0, src_root)
+    set_mr(ipc_buf, 4, rights)
+    tag := msg_info_new(inv_cnode_copy, 0, 1, 5)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, dest_root, tag, dest_idx, dest_depth, src_idx, src_depth, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end cnode_copy
+
+public cnode_revoke: (ipc_buf: u64, root: u64, idx: u64, depth: u64) -> (err: u64) =
+    tag := msg_info_new(inv_cnode_revoke, 0, 0, 2)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, root, tag, idx, depth, 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end cnode_revoke
+
+public cnode_delete: (ipc_buf: u64, root: u64, idx: u64, depth: u64) -> (err: u64) =
+    tag := msg_info_new(inv_cnode_delete, 0, 0, 2)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, root, tag, idx, depth, 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end cnode_delete
+
+public cnode_save_caller: (ipc_buf: u64, root: u64, idx: u64, depth: u64) -> (err: u64) =
+    tag := msg_info_new(inv_cnode_save_caller, 0, 0, 2)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, root, tag, idx, depth, 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end cnode_save_caller
+
+public tcb_configure: (ipc_buf: u64, tcb: u64, fault_ep: u64, cspace_root: u64, cspace_data: u64, vspace_root: u64, vspace_data: u64, buf_addr: u64, buf_frame: u64) -> (err: u64) =
+    set_cap(ipc_buf, 0, cspace_root)
+    set_cap(ipc_buf, 1, vspace_root)
+    set_cap(ipc_buf, 2, buf_frame)
+    tag := msg_info_new(inv_tcb_configure, 0, 3, 4)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, tcb, tag, fault_ep, cspace_data, vspace_data, buf_addr, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end tcb_configure
+
+public tcb_set_priority: (ipc_buf: u64, tcb: u64, auth_tcb: u64, prio: u64) -> (err: u64) =
+    set_cap(ipc_buf, 0, auth_tcb)
+    tag := msg_info_new(inv_tcb_set_priority, 0, 1, 1)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, tcb, tag, prio, 0, 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end tcb_set_priority
+
+--- Write `x86_64` `seL4_UserContext` (`rip`, `rsp`, `rflags=0x202`, `rax..rsi=0`, `rdi=arg0`).
+public tcb_write_registers: (ipc_buf: u64, tcb: u64, resume: u64, pc: u64, sp: u64, arg0: u64) -> (err: u64) =
+    set_mr(ipc_buf, 4, 0x202) -- rflags (IF = 1)
+    set_mr(ipc_buf, 5, 0)     -- rax
+    set_mr(ipc_buf, 6, 0)     -- rbx
+    set_mr(ipc_buf, 7, 0)     -- rcx
+    set_mr(ipc_buf, 8, 0)     -- rdx
+    set_mr(ipc_buf, 9, 0)     -- rsi
+    set_mr(ipc_buf, 10, arg0) -- rdi (SysV ABI arg 0 = ipc_buf)
+    tag := msg_info_new(inv_tcb_write_registers, 0, 0, 11)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, tcb, tag, resume, 9, pc, sp, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end tcb_write_registers
+
+public tcb_suspend: (ipc_buf: u64, tcb: u64) -> (err: u64) =
+    tag := msg_info_new(inv_tcb_suspend, 0, 0, 0)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, tcb, tag, 0, 0, 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end tcb_suspend
+
+public tcb_resume: (ipc_buf: u64, tcb: u64) -> (err: u64) =
+    tag := msg_info_new(inv_tcb_resume, 0, 0, 0)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, tcb, tag, 0, 0, 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end tcb_resume
+
+public tcb_bind_notification: (ipc_buf: u64, tcb: u64, ntfn: u64) -> (err: u64) =
+    set_cap(ipc_buf, 0, ntfn)
+    tag := msg_info_new(inv_tcb_bind_notification, 0, 1, 0)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, tcb, tag, 0, 0, 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end tcb_bind_notification
+
+public x86_asid_pool_assign: (ipc_buf: u64, asid_pool: u64, vspace: u64) -> (err: u64) =
+    set_cap(ipc_buf, 0, vspace)
+    tag := msg_info_new(inv_x86_asid_pool_assign, 0, 1, 0)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, asid_pool, tag, 0, 0, 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end x86_asid_pool_assign
+
+public x86_pdpt_map: (ipc_buf: u64, pdpt: u64, vspace: u64, vaddr: u64, attr: u64) -> (err: u64) =
+    set_cap(ipc_buf, 0, vspace)
+    tag := msg_info_new(inv_x86_pdpt_map, 0, 1, 2)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, pdpt, tag, vaddr, attr, 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end x86_pdpt_map
+
+public x86_pd_map: (ipc_buf: u64, pd: u64, vspace: u64, vaddr: u64, attr: u64) -> (err: u64) =
+    set_cap(ipc_buf, 0, vspace)
+    tag := msg_info_new(inv_x86_pd_map, 0, 1, 2)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, pd, tag, vaddr, attr, 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end x86_pd_map
+
+public x86_pt_map: (ipc_buf: u64, pt: u64, vspace: u64, vaddr: u64, attr: u64) -> (err: u64) =
+    set_cap(ipc_buf, 0, vspace)
+    tag := msg_info_new(inv_x86_pt_map, 0, 1, 2)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, pt, tag, vaddr, attr, 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end x86_pt_map
+
+public x86_page_map: (ipc_buf: u64, page: u64, vspace: u64, vaddr: u64, rights: u64, attr: u64) -> (err: u64) =
+    set_cap(ipc_buf, 0, vspace)
+    tag := msg_info_new(inv_x86_page_map, 0, 1, 3)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, page, tag, vaddr, rights, attr, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end x86_page_map
+
+public x86_page_unmap: (ipc_buf: u64, page: u64) -> (err: u64) =
+    tag := msg_info_new(inv_x86_page_unmap, 0, 0, 0)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, page, tag, 0, 0, 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end x86_page_unmap
+
+public x86_ioport_control_issue: (ipc_buf: u64, first_port: u64, last_port: u64, root: u64, idx: u64, depth: u64) -> (err: u64) =
+    set_cap(ipc_buf, 0, root)
+    tag := msg_info_new(inv_x86_ioport_control_issue, 0, 1, 4)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, cap_ioport_control, tag, first_port, last_port, idx, depth, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end x86_ioport_control_issue
+
+public x86_ioport_in8: (ipc_buf: u64, ioport_cap: u64, port: u64) -> (val: u8) =
+    tag := msg_info_new(inv_x86_ioport_in8, 0, 0, 1)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, ioport_cap, tag, port & 0xFFFF, 0, 0, 0, scratch)
+    val = u8(read_u64(scratch + 16) & 0xFF)
+end x86_ioport_in8
+
+public x86_ioport_out8: (ipc_buf: u64, ioport_cap: u64, port: u64, data: u8) -> (err: u64) =
+    tag := msg_info_new(inv_x86_ioport_out8, 0, 0, 2)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, ioport_cap, tag, port & 0xFFFF, u64(data), 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end x86_ioport_out8

@@ -169,6 +169,9 @@ public cap_id_ninep: u64 = 9
 --- `.signet.caps` capability ID for a driver's IRQ notification (`rights_read`).
 public cap_id_irq_ntfn: u64 = 10
 
+--- `.signet.caps` capability ID for an x86_64 hardware I/O port range capability.
+public cap_id_ioport: u64 = 11
+
 --- Signet VFS/manifest right bitmask: read-only (`0b01`).
 public cap_right_ro: u64 = 1
 

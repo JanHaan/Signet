@@ -1,5 +1,5 @@
 {
-  description = "Landin-OS: capability-native self-hosting OS in Landin atop raw seL4";
+  description = "Signet: capability-native self-hosting OS in Landin atop raw seL4 (aarch64 & x86_64)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -38,6 +38,8 @@
           pkgs.ncurses
           pkgs.gcc
           pkgs.binutils
+          pkgs.pkgsCross.gnu64.buildPackages.gcc
+          pkgs.pkgsCross.gnu64.buildPackages.binutils
           pythonEnv
         ];
 

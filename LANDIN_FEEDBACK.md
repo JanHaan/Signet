@@ -26,4 +26,9 @@ Notes on Landin / `refine` ergonomics and missing capabilities encountered while
 - **Workaround:** Every Signet binary currently implements a custom `_start` naked stub, links `-nostdlib`, and calls Signet's `lib/sel4` + `lib/ipc` directly.
 - **Desired:** A first-class `platform/signet` backend in Landin's runtime/stdlib implementing the `hosted` capability surface atop Signet's capability IPC (`OP_READ`/`OP_WRITE`/`OP_LIST`/`OP_STAT`/`OP_SPAWN`/`OP_WAIT`) and `.signet.caps` manifests, enabling unmodified hosted Landin programs — and eventually the `refine` compiler itself — to run natively on Signet.
 
+## 6. `x86_64` inline `assembler.block` ergonomics for `syscall` ABI
+- **Current state:** On `x86_64`, seL4's `syscall` instruction clobbers `%rsp` (requiring `movq %rsp, %rbx; syscall; movq %rbx, %rsp`), but ordinary `assembler.block` rejects naming `%rsp` (`L0330`) and forbids `call` (`L0330`), while `extern(naked)` requires a `() -> none` signature (`L0345`).
+- **Workaround:** Placed the 30-line `_sel4_x64_syscall_raw` and `_sel4_x64_debug_put_char` trampolines in `lib/sel4_x86_64/syscall_x86_64.S` and called them cleanly from Landin via `extern(c) link(symbol: "...")`.
+- **Desired:** Allow saving/restoring `%rsp` across `syscall` (or allow `extern(naked)` with typed ABI parameters) so `x86_64` microkernel syscall bindings can be 100% pure Landin just like `aarch64` (`svc #0`).
+
 

@@ -14,19 +14,6 @@ import signet/lib/ipc
 cap_console: u64 = 1
 cap_done: u64 = 2
 
---- Naked ELF64 entry stub (`_start`).
---- `procmgr` initializes `x0 = ipc_buf` and `sp` via `seL4_TCB_WriteRegisters`;
---- tail-calls `app_main` and parks in `wfi` if it ever returns.
-link(symbol: "_start")
-public extern(naked) user_start: () -> none =
-    assembler.block("""
-        bl app_main
-    1:
-        wfi
-        b 1b
-    """)
-end user_start
-
 --- Print a greeting via `cap_console`, notify `cap_done`, and spin until reaped.
 link(symbol: "app_main")
 public app_main: (ipc_buf: u64) -> none =

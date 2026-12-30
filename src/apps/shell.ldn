@@ -908,18 +908,6 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
     ipc.console_write(ipc_buf, cap_console, "unknown command (try 'help')\n")
 end dispatch_command
 
---- Naked ELF64 entry stub (`_start`).
---- Receives `ipc_buf` in `x0`, calls `app_main`, and halts if it returns.
-link(symbol: "_start")
-public extern(naked) user_start: () -> none =
-    assembler.block("""
-        bl app_main
-    1:
-        wfi
-        b 1b
-    """)
-end user_start
-
 --- Interactive shell REPL entry point.
 link(symbol: "app_main")
 public app_main: (ipc_buf: u64) -> none =
