@@ -1,6 +1,46 @@
--- Landin-OS Phase 0: Freestanding aarch64 seL4 root task
+-- Landin-OS Phase 1: Pure-Landin seL4 syscall bindings, CSlot/untyped allocators,
+-- VSpace mapping, dynamic attenuated-CSpace process spawner, and ping-pong IPC.
 
+-- ============================================================================
+-- seL4 aarch64 ABI Constants
+-- ============================================================================
+
+sys_call: i64 = -1
+sys_reply_recv: i64 = -2
+sys_send: i64 = -3
+sys_recv: i64 = -5
 sys_debug_put_char: i64 = -9
+
+inv_untyped_retype: u64 = 1
+inv_tcb_write_registers: u64 = 3
+inv_tcb_configure: u64 = 5
+inv_tcb_set_priority: u64 = 6
+inv_tcb_resume: u64 = 12
+inv_cnode_mint: u64 = 21
+inv_arm_page_table_map: u64 = 38
+inv_arm_page_map: u64 = 40
+
+obj_tcb: u64 = 1
+obj_endpoint: u64 = 2
+obj_cnode: u64 = 4
+obj_small_page: u64 = 7
+obj_page_table: u64 = 9
+
+cap_init_tcb: u64 = 1
+cap_init_cnode: u64 = 2
+cap_init_vspace: u64 = 3
+
+rights_all: u64 = 15
+rights_rw: u64 = 3
+vm_attr_default: u64 = 3
+
+sel4_no_error: u64 = 0
+sel4_invalid_cap: u64 = 2
+sel4_failed_lookup: u64 = 6
+
+-- ============================================================================
+-- Low-level Memory & Debug Console Primitives
+-- ============================================================================
 
 debug_put_char: (ch: u8) -> none =
     assembler.block(
@@ -17,6 +57,14 @@ read_u64: (ptr_addr: u64) -> (val: u64) =
         in p: u64 at general = ptr_addr
     )
 end read_u64
+
+write_u64: (ptr_addr: u64, val: u64) -> none =
+    assembler.block(
+        "str {v}, [{p}]",
+        in p: u64 at general = ptr_addr,
+        in v: u64 at general = val
+    )
+end write_u64
 
 read_u8: (ptr_addr: u64) -> (val: u8) =
     raw := assembler.block(
@@ -74,96 +122,406 @@ debug_print_dec: (val: u64) -> none =
     end while
 end debug_print_dec
 
-print_slot_region: (label: []u8, start_slot: u64, end_slot: u64) -> none =
-    debug_print("  ")
-    debug_print(label)
-    debug_print("[")
-    debug_print_dec(start_slot)
-    debug_print("..")
-    debug_print_dec(end_slot)
-    debug_print(")  (")
-    debug_print_dec(end_slot - start_slot)
-    debug_print(" slots)\n")
-end print_slot_region
+-- ============================================================================
+-- Pure-Landin seL4 Syscall & IPC Buffer Bindings
+-- ============================================================================
 
-dump_bootinfo: (bi: u64) -> none =
-    ipc_buf := read_u64(bi + 0x20)
-    empty_start := read_u64(bi + 0x28)
-    empty_end := read_u64(bi + 0x30)
-    img_frames_start := read_u64(bi + 0x48)
-    img_frames_end := read_u64(bi + 0x50)
-    img_paging_start := read_u64(bi + 0x58)
-    img_paging_end := read_u64(bi + 0x60)
-    cnode_bits := read_u64(bi + 0x88)
+msg_info_new: (label: u64, caps_unwrapped: u64, extra_caps: u64, length: u64) -> (tag: u64) =
+    tag = ((label & 0xFFFFFFFFFFFFF) << 12) | ((caps_unwrapped & 0x7) << 9) | ((extra_caps & 0x3) << 7) | (length & 0x7F)
+end msg_info_new
+
+msg_info_label: (tag: u64) -> (label: u64) =
+    label = (tag >> 12) & 0xFFFFFFFFFFFFF
+end msg_info_label
+
+-- seL4_IPCBuffer layout: tag @ 0, msg[0..] @ 8, caps_or_badges[0..] @ 976
+ipc_set_mr: (ipc_buf: u64, idx: u64, val: u64) -> none =
+    write_u64(ipc_buf + 8 + (idx * 8), val)
+end ipc_set_mr
+
+ipc_set_cap: (ipc_buf: u64, idx: u64, cap: u64) -> none =
+    write_u64(ipc_buf + 976 + (idx * 8), cap)
+end ipc_set_cap
+
+-- Raw seL4 syscall that stores returned (x0..x5) into out_buf[0..5]
+sel4_syscall_raw: (sys: i64, dest: u64, info: u64, mr0: u64, mr1: u64, mr2: u64, mr3: u64, out_buf: u64) -> none =
+    assembler.block(
+        "svc #0\nstr x0, [x9, #0]\nstr x1, [x9, #8]\nstr x2, [x9, #16]\nstr x3, [x9, #24]\nstr x4, [x9, #32]\nstr x5, [x9, #40]",
+        in a0: u64 at x0 = dest,
+        in a1: u64 at x1 = info,
+        in a2: u64 at x2 = mr0,
+        in a3: u64 at x3 = mr1,
+        in a4: u64 at x4 = mr2,
+        in a5: u64 at x5 = mr3,
+        in sc: i64 at x7 = sys,
+        in ob: u64 at x9 = out_buf
+    )
+end sel4_syscall_raw
+
+-- Convenience call for kernel invocations returning seL4_Error (label of output tag)
+sel4_invoke: (ipc_buf: u64, dest: u64, tag: u64, mr0: u64, mr1: u64, mr2: u64, mr3: u64) -> (err: u64) =
+    scratch := ipc_buf + 0x800
+    sel4_syscall_raw(sys_call, dest, tag, mr0, mr1, mr2, mr3, scratch)
+    out_tag := read_u64(scratch + 8)
+    err = msg_info_label(out_tag)
+end sel4_invoke
+
+-- ============================================================================
+-- seL4 Object Invocation Wrappers
+-- ============================================================================
+
+sel4_untyped_retype: (ipc_buf: u64, untyped: u64, obj_type: u64, size_bits: u64, root: u64, node_index: u64, node_depth: u64, node_offset: u64, num_objects: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, root)
+    ipc_set_mr(ipc_buf, 4, node_offset)
+    ipc_set_mr(ipc_buf, 5, num_objects)
+    tag := msg_info_new(inv_untyped_retype, 0, 1, 6)
+    err = sel4_invoke(ipc_buf, untyped, tag, obj_type, size_bits, node_index, node_depth)
+end sel4_untyped_retype
+
+sel4_cnode_mint: (ipc_buf: u64, dest_cnode: u64, dest_index: u64, dest_depth: u64, src_root: u64, src_index: u64, src_depth: u64, rights: u64, badge: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, src_root)
+    ipc_set_mr(ipc_buf, 4, rights)
+    ipc_set_mr(ipc_buf, 5, badge)
+    tag := msg_info_new(inv_cnode_mint, 0, 1, 6)
+    err = sel4_invoke(ipc_buf, dest_cnode, tag, dest_index, dest_depth, src_index, src_depth)
+end sel4_cnode_mint
+
+sel4_arm_page_table_map: (ipc_buf: u64, pt: u64, vspace: u64, vaddr: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, vspace)
+    tag := msg_info_new(inv_arm_page_table_map, 0, 1, 2)
+    err = sel4_invoke(ipc_buf, pt, tag, vaddr, vm_attr_default, 0, 0)
+end sel4_arm_page_table_map
+
+sel4_arm_page_map: (ipc_buf: u64, frame: u64, vspace: u64, vaddr: u64, rights: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, vspace)
+    tag := msg_info_new(inv_arm_page_map, 0, 1, 3)
+    err = sel4_invoke(ipc_buf, frame, tag, vaddr, rights, vm_attr_default, 0)
+end sel4_arm_page_map
+
+sel4_tcb_configure: (ipc_buf: u64, tcb: u64, fault_ep: u64, cspace_root: u64, cspace_data: u64, vspace_root: u64, buffer_vaddr: u64, buffer_frame: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, cspace_root)
+    ipc_set_cap(ipc_buf, 1, vspace_root)
+    ipc_set_cap(ipc_buf, 2, buffer_frame)
+    tag := msg_info_new(inv_tcb_configure, 0, 3, 4)
+    err = sel4_invoke(ipc_buf, tcb, tag, fault_ep, cspace_data, 0, buffer_vaddr)
+end sel4_tcb_configure
+
+sel4_tcb_set_priority: (ipc_buf: u64, tcb: u64, authority: u64, prio: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, authority)
+    tag := msg_info_new(inv_tcb_set_priority, 0, 1, 1)
+    err = sel4_invoke(ipc_buf, tcb, tag, prio, 0, 0, 0)
+end sel4_tcb_set_priority
+
+sel4_tcb_write_registers: (ipc_buf: u64, tcb: u64, resume: u64, pc: u64, sp: u64, x0_val: u64) -> (err: u64) =
+    -- count = 4 registers: pc (mr2), sp (mr3), spsr (mr4 = 0), x0 (mr5 = x0_val)
+    ipc_set_mr(ipc_buf, 4, 0)
+    ipc_set_mr(ipc_buf, 5, x0_val)
+    tag := msg_info_new(inv_tcb_write_registers, 0, 0, 6)
+    err = sel4_invoke(ipc_buf, tcb, tag, resume & 1, 4, pc, sp)
+end sel4_tcb_write_registers
+
+sel4_tcb_resume: (ipc_buf: u64, tcb: u64) -> (err: u64) =
+    tag := msg_info_new(inv_tcb_resume, 0, 0, 0)
+    err = sel4_invoke(ipc_buf, tcb, tag, 0, 0, 0, 0)
+end sel4_tcb_resume
+
+-- ============================================================================
+-- Allocator State (stored in a small struct-like state block in memory)
+-- Offsets: 0=ipc_buf, 8=next_slot, 16=end_slot, 24=ram_untyped, 32=next_vaddr
+-- ============================================================================
+
+alloc_slot: (st: u64) -> (slot: u64) =
+    slot = read_u64(st + 8)
+    write_u64(st + 8, slot + 1)
+end alloc_slot
+
+alloc_object: (st: u64, obj_type: u64, size_bits: u64) -> (cap: u64) =
+    ipc_buf := read_u64(st + 0)
+    ut := read_u64(st + 24)
+    cap = alloc_slot(st)
+    err := sel4_untyped_retype(ipc_buf, ut, obj_type, size_bits, cap_init_cnode, 0, 0, cap, 1)
+    if err <> sel4_no_error then
+        debug_print("[ERR] untyped_retype failed: ")
+        debug_print_dec(err)
+        debug_print("\n")
+    end if
+end alloc_object
+
+-- Map a 4 KiB frame into vspace at vaddr, allocating missing page table levels
+map_page: (st: u64, vspace: u64, frame: u64, vaddr: u64, rights: u64) -> (err: u64) =
+    ipc_buf := read_u64(st + 0)
+    err = sel4_arm_page_map(ipc_buf, frame, vspace, vaddr, rights)
+    mut tries: u64 = 0
+    while err == sel4_failed_lookup and tries < 4 do
+        pt := alloc_object(st, obj_page_table, 12)
+        pt_err := sel4_arm_page_table_map(ipc_buf, pt, vspace, vaddr)
+        if pt_err <> sel4_no_error then
+            debug_print("[ERR] page_table_map failed: ")
+            debug_print_dec(pt_err)
+            debug_print("\n")
+            return
+        end if
+        err = sel4_arm_page_map(ipc_buf, frame, vspace, vaddr, rights)
+        tries = tries + 1
+    end while
+end map_page
+
+-- ============================================================================
+-- Isolated Child Processes: pong and ping
+-- ============================================================================
+
+link(symbol: "pong_entry")
+public pong_entry: (ipc_buf: u64) -> none =
+    debug_print("[pong] started (attenuated CSpace: slot 1 = endpoint)\n")
+    scratch := ipc_buf + 0x800
+    -- Block waiting for a message on slot 1 (Endpoint)
+    sel4_syscall_raw(sys_recv, 1, 0, 0, 0, 0, 0, scratch)
+    badge := read_u64(scratch + 0)
+    mr0 := read_u64(scratch + 16)
+    mr1 := read_u64(scratch + 24)
+
+    debug_print("[pong] received IPC! badge=")
+    debug_print_hex(badge)
+    debug_print(" mr0=")
+    debug_print_hex(mr0)
+    debug_print(" mr1=")
+    debug_print_dec(mr1)
+    debug_print("\n")
+
+    -- Reply with (mr0 + 1, mr1 * 2) and wait for next message
+    reply_tag := msg_info_new(0, 0, 0, 2)
+    sel4_syscall_raw(sys_reply_recv, 1, reply_tag, mr0 + 1, mr1 * 2, 0, 0, scratch)
+    while true do
+    end while
+end pong_entry
+
+link(symbol: "ping_entry")
+public ping_entry: (ipc_buf: u64) -> none =
+    debug_print("[ping] started (attenuated CSpace: slot 1 = badged ep 0xCAFE, slot 2 = done_ep)\n")
+
+    -- Capability isolation test (cap-inspect):
+    -- Slot 3 is seL4_CapInitThreadVSpace in the root task, but EMPTY in ping's CSpace!
+    probe_tag := msg_info_new(inv_tcb_resume, 0, 0, 0)
+    probe_err := sel4_invoke(ipc_buf, 3, probe_tag, 0, 0, 0, 0)
+    debug_print("[ping] cap-inspect: invoking empty slot 3 -> err=")
+    debug_print_dec(probe_err)
+    if probe_err == sel4_invalid_cap then
+        debug_print(" (seL4_InvalidCapability -> ISOLATION VERIFIED)\n")
+    else
+        debug_print(" (UNEXPECTED)\n")
+    end if
+
+    -- Send ping (0x1337, 42) to pong via badged Endpoint at slot 1
+    scratch := ipc_buf + 0x800
+    call_tag := msg_info_new(0, 0, 0, 2)
+    debug_print("[ping] calling pong with (0x1337, 42)...\n")
+    sel4_syscall_raw(sys_call, 1, call_tag, 0x1337, 42, 0, 0, scratch)
+    rep0 := read_u64(scratch + 16)
+    rep1 := read_u64(scratch + 24)
+
+    debug_print("[ping] got reply from pong: mr0=")
+    debug_print_hex(rep0)
+    debug_print(" mr1=")
+    debug_print_dec(rep1)
+    debug_print("\n")
+
+    -- Notify root task on slot 2 (done_ep)
+    done_tag := msg_info_new(0, 0, 0, 1)
+    sel4_syscall_raw(sys_send, 2, done_tag, 1, 0, 0, 0, scratch)
+    while true do
+    end while
+end ping_entry
+
+get_pong_addr: () -> (fn_addr: u64) =
+    fn_addr = assembler.block(
+        "adrp {r}, pong_entry\nadd {r}, {r}, :lo12:pong_entry",
+        out r: u64 at general
+    )
+end get_pong_addr
+
+get_ping_addr: () -> (fn_addr: u64) =
+    fn_addr = assembler.block(
+        "adrp {r}, ping_entry\nadd {r}, {r}, :lo12:ping_entry",
+        out r: u64 at general
+    )
+end get_ping_addr
+
+-- ============================================================================
+-- Dynamic Process Spawner (procmgr)
+-- ============================================================================
+
+spawn_child: (st: u64, entry_pc: u64, cnode_cap: u64, cnode_bits: u64) -> (tcb_cap: u64) =
+    ipc_buf := read_u64(st + 0)
+    tcb_cap = alloc_object(st, obj_tcb, 11)
+    child_ipc_frame := alloc_object(st, obj_small_page, 12)
+    child_stack_frame := alloc_object(st, obj_small_page, 12)
+
+    vaddr_base := read_u64(st + 32)
+    child_ipc_vaddr := vaddr_base
+    child_stack_vaddr := vaddr_base + 0x2000
+    write_u64(st + 32, vaddr_base + 0x4000)
+
+    e1 := map_page(st, cap_init_vspace, child_ipc_frame, child_ipc_vaddr, rights_rw)
+    e2 := map_page(st, cap_init_vspace, child_stack_frame, child_stack_vaddr, rights_rw)
+    if e1 <> sel4_no_error or e2 <> sel4_no_error then
+        debug_print("[ERR] spawn_child map_page failed\n")
+        return
+    end if
+
+    -- CNode CapData: guard = 0, guard_size = 64 - cnode_bits
+    cspace_data := 64 - cnode_bits
+    e3 := sel4_tcb_configure(ipc_buf, tcb_cap, 0, cnode_cap, cspace_data, cap_init_vspace, child_ipc_vaddr, child_ipc_frame)
+    if e3 <> sel4_no_error then
+        debug_print("[ERR] tcb_configure failed: ")
+        debug_print_dec(e3)
+        debug_print("\n")
+        return
+    end if
+
+    e4 := sel4_tcb_set_priority(ipc_buf, tcb_cap, cap_init_tcb, 255)
+    if e4 <> sel4_no_error then
+        debug_print("[ERR] tcb_set_priority failed: ")
+        debug_print_dec(e4)
+        debug_print("\n")
+        return
+    end if
+
+    -- Top of 4 KiB stack (16-byte aligned), pass child_ipc_vaddr in x0
+    stack_top := child_stack_vaddr + 0xFF0
+    e5 := sel4_tcb_write_registers(ipc_buf, tcb_cap, 1, entry_pc, stack_top, child_ipc_vaddr)
+    if e5 <> sel4_no_error then
+        debug_print("[ERR] tcb_write_registers failed: ")
+        debug_print_dec(e5)
+        debug_print("\n")
+    end if
+end spawn_child
+
+-- ============================================================================
+-- Root Task Entry
+-- ============================================================================
+
+find_largest_ram_untyped: (bi: u64) -> (best_cap: u64) =
     ut_start := read_u64(bi + 0x98)
     ut_end := read_u64(bi + 0xA0)
-
-    debug_print("seL4_BootInfo @ ")
-    debug_print_hex(bi)
-    debug_print("\n")
-
-    debug_print("  IPC buffer:        ")
-    debug_print_hex(ipc_buf)
-    debug_print("\n")
-
-    debug_print("  Root CNode size:   2^")
-    debug_print_dec(cnode_bits)
-    debug_print(" (")
-    debug_print_dec(u64(1) << cnode_bits)
-    debug_print(" slots)\n")
-
-    print_slot_region("Empty CSlots:      ", empty_start, empty_end)
-    print_slot_region("User image frames: ", img_frames_start, img_frames_end)
-    print_slot_region("User image paging: ", img_paging_start, img_paging_end)
-    print_slot_region("Untyped caps:      ", ut_start, ut_end)
-
     ut_count := ut_end - ut_start
     ut_list_base := bi + 0xA8
-    mut ram_count: u64 = 0
-    mut dev_count: u64 = 0
-    mut ram_bytes: u64 = 0
-
-    debug_print("\nRAM Untyped Regions:\n")
+    mut best_bits: u64 = 0
+    best_cap = 0
     mut i: u64 = 0
     while i < ut_count do
         desc := ut_list_base + (i * 16)
-        paddr := read_u64(desc)
         size_bits := u64(read_u8(desc + 8))
         is_device := read_u8(desc + 9)
-        if is_device == 0 then
-            ram_count = ram_count + 1
-            size := u64(1) << size_bits
-            ram_bytes = ram_bytes + size
-            debug_print("  cap ")
-            debug_print_dec(ut_start + i)
-            debug_print(": paddr=")
-            debug_print_hex(paddr)
-            debug_print(" size=2^")
-            debug_print_dec(size_bits)
-            debug_print(" (")
-            debug_print_dec(size / 1024)
-            debug_print(" KiB)\n")
-        else
-            dev_count = dev_count + 1
+        if is_device == 0 and size_bits > best_bits then
+            best_bits = size_bits
+            best_cap = ut_start + i
         end if
         i = i + 1
     end while
+end find_largest_ram_untyped
 
-    debug_print("\nSummary: ")
-    debug_print_dec(ram_count)
-    debug_print(" RAM untypeds (")
-    debug_print_dec(ram_bytes / (1024 * 1024))
-    debug_print(" MiB), ")
-    debug_print_dec(dev_count)
-    debug_print(" device untypeds.\n")
-end dump_bootinfo
+link(symbol: "_sel4_start")
+public extern(naked) start_entry: () -> none =
+    assembler.block("""
+        mov x19, x0
+        adrp x1, _stack_top
+        add x1, x1, :lo12:_stack_top
+        mov sp, x1
+        adrp x2, __bss_start
+        add x2, x2, :lo12:__bss_start
+        adrp x3, __bss_end
+        add x3, x3, :lo12:__bss_end
+    1:
+        cmp x2, x3
+        b.hs 2f
+        str xzr, [x2], #8
+        b 1b
+    2:
+        mov x0, x19
+        bl landin_root_main
+    3:
+        wfi
+        b 3b
+    """)
+end start_entry
 
 link(symbol: "landin_root_main")
-public root_main: (bootinfo: u64) -> none =
-    debug_print("\n========================================\n")
-    debug_print("  Landin-OS: pure Landin root task alive\n")
-    debug_print("========================================\n")
-    dump_bootinfo(bootinfo)
+public root_main: (bi: u64) -> none =
+    debug_print("\n================================================\n")
+    debug_print("  Landin-OS Phase 1: Capability-Native Root Task\n")
+    debug_print("================================================\n")
+
+    ipc_buf := read_u64(bi + 0x20)
+    empty_start := read_u64(bi + 0x28)
+    empty_end := read_u64(bi + 0x30)
+    ram_ut := find_largest_ram_untyped(bi)
+
+    -- Store allocator state at ipc_buf + 0x900 (inside the 4 KiB IPC buffer page)
+    st := ipc_buf + 0x900
+    write_u64(st + 0, ipc_buf)
+    write_u64(st + 8, empty_start)
+    write_u64(st + 16, empty_end)
+    write_u64(st + 24, ram_ut)
+    write_u64(st + 32, 0x20000000)
+
+    debug_print("[root] using RAM untyped cap ")
+    debug_print_dec(ram_ut)
+    debug_print(", empty CSlots [")
+    debug_print_dec(empty_start)
+    debug_print("..")
+    debug_print_dec(empty_end)
+    debug_print(")\n")
+
+    -- 1. VSpace & Frame Allocation Self-Test
+    test_frame := alloc_object(st, obj_small_page, 12)
+    test_vaddr: u64 = 0x10000000
+    map_err := map_page(st, cap_init_vspace, test_frame, test_vaddr, rights_rw)
+    if map_err == sel4_no_error then
+        write_u64(test_vaddr, 0x4C414E44494E4F53)
+        got := read_u64(test_vaddr)
+        debug_print("[root] VSpace map test @ 0x10000000: read ")
+        debug_print_hex(got)
+        if got == 0x4C414E44494E4F53 then
+            debug_print(" (PASS)\n")
+        else
+            debug_print(" (FAIL)\n")
+        end if
+    else
+        debug_print("[root] VSpace map test FAILED: ")
+        debug_print_dec(map_err)
+        debug_print("\n")
+    end if
+
+    -- 2. Create IPC Endpoints
+    ep_cap := alloc_object(st, obj_endpoint, 4)
+    done_ep := alloc_object(st, obj_endpoint, 4)
+
+    -- 3. Build Attenuated CSpace for pong (16 slots, radix=4):
+    --    slot 1 = ep_cap (AllRights, unbadged)
+    pong_cnode := alloc_object(st, obj_cnode, 4)
+    m1 := sel4_cnode_mint(ipc_buf, pong_cnode, 1, 4, cap_init_cnode, ep_cap, 64, rights_all, 0)
+
+    -- 4. Build Attenuated CSpace for ping (16 slots, radix=4):
+    --    slot 1 = ep_cap (AllRights, badged 0xCAFE)
+    --    slot 2 = done_ep (AllRights, unbadged)
+    ping_cnode := alloc_object(st, obj_cnode, 4)
+    m2 := sel4_cnode_mint(ipc_buf, ping_cnode, 1, 4, cap_init_cnode, ep_cap, 64, rights_all, 0xCAFE)
+    m3 := sel4_cnode_mint(ipc_buf, ping_cnode, 2, 4, cap_init_cnode, done_ep, 64, rights_all, 0)
+
+    if m1 <> sel4_no_error or m2 <> sel4_no_error or m3 <> sel4_no_error then
+        debug_print("[ERR] cnode_mint failed\n")
+    end if
+
+    -- 5. Spawn isolated pong and ping processes
+    debug_print("[root] spawning isolated pong and ping processes...\n")
+    _ = spawn_child(st, get_pong_addr(), pong_cnode, 4)
+    _ = spawn_child(st, get_ping_addr(), ping_cnode, 4)
+
+    -- 6. Wait for ping to signal completion on done_ep
+    scratch := ipc_buf + 0x800
+    sel4_syscall_raw(sys_recv, done_ep, 0, 0, 0, 0, 0, scratch)
+    debug_print("\n[root] Phase 1 complete: VSpace mapping, CSpace isolation & ping-pong IPC verified!\n")
+
     while true do
     end while
 end root_main

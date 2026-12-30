@@ -21,6 +21,10 @@ SECTIONS {
         *(.bss .bss.*)
         *(COMMON)
         __bss_end = .;
+        . = ALIGN(16);
+        _stack_bottom = .;
+        . += 65536;
+        _stack_top = .;
     }
 
     /DISCARD/ : {

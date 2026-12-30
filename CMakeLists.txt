@@ -32,12 +32,11 @@ add_custom_command(
 )
 
 add_executable(landin_root
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/root/start.S"
     "${ROOT_ASM}"
 )
 set_target_properties(landin_root PROPERTIES
     LINKER_LANGUAGE C
-    LINK_FLAGS "-nostdlib -nostartfiles -static -T ${CMAKE_CURRENT_SOURCE_DIR}/src/root/linker.ld"
+    LINK_FLAGS "-nostdlib -nostartfiles -static -Wl,-e,_sel4_start -T ${CMAKE_CURRENT_SOURCE_DIR}/src/root/linker.ld"
 )
 
 include(rootserver)
