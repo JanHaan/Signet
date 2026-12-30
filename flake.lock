@@ -1,0 +1,82 @@
+{
+  "nodes": {
+    "landin": {
+      "inputs": {
+        "nix-packages": "nix-packages",
+        "nixpkgs": [
+          "landin",
+          "nix-packages",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798652872,
+        "narHash": "sha256-9u7r2AvwAZI+T018ZPpmFX6o8jJ5d6kUif5bFyWrdKI=",
+        "path": "/home/jan/src/Landin",
+        "type": "path"
+      },
+      "original": {
+        "path": "/home/jan/src/Landin",
+        "type": "path"
+      }
+    },
+    "nix-packages": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1797906786,
+        "narHash": "sha256-da2aKq4049seTm5xWmNDOCn4tLYNSZO132yyic8Pxe8=",
+        "owner": "701-dev",
+        "repo": "nix-packages",
+        "rev": "124a3c7cd5270955d3c3908445c4b0a18dfca8cd",
+        "type": "github"
+      },
+      "original": {
+        "owner": "701-dev",
+        "repo": "nix-packages",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1787135253,
+        "narHash": "sha256-RD2kNWCG+Bjo6h+JVjWVNntZs2GtRoeY2xHjts/FNkA=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "ffb3c9b700e759be2ef13237c9d8f953b32a1e46",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "ffb3c9b700e759be2ef13237c9d8f953b32a1e46",
+        "type": "github"
+      }
+    },
+    "nixpkgs_2": {
+      "locked": {
+        "lastModified": 1798585937,
+        "narHash": "sha256-cFFBlN1oB3vUYCTO5xXnLITRXejvLt/Nu7qx63hJFRs=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "0a961f2ba865a8881a7689536f72d7a37a9b0c9b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "landin": "landin",
+        "nixpkgs": "nixpkgs_2"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

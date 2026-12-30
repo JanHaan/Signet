@@ -1,0 +1,8 @@
+build/
+third_party/
+result
+result-*
+*.o
+*.s
+*.elf
+*.img

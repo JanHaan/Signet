@@ -1,0 +1,173 @@
+-- Landin-OS Phase 0: Freestanding aarch64 seL4 root task
+
+sys_debug_put_char: i64 = -9
+
+debug_put_char: (ch: u8) -> none =
+    assembler.block(
+        "svc #0",
+        in c: u64 at x0 = u64(ch),
+        in sys: i64 at x7 = sys_debug_put_char
+    )
+end debug_put_char
+
+read_u64: (ptr_addr: u64) -> (val: u64) =
+    val = assembler.block(
+        "ldr {res}, [{p}]",
+        out res: u64 at general,
+        in p: u64 at general = ptr_addr
+    )
+end read_u64
+
+read_u8: (ptr_addr: u64) -> (val: u8) =
+    raw := assembler.block(
+        "ldrb {res}, [{p}]",
+        out res: u32 at general,
+        in p: u64 at general = ptr_addr
+    )
+    val = u8(raw & 0xFF)
+end read_u8
+
+debug_print: (s: []u8) -> none =
+    mut i: usize = 0
+    while i < lenof s do
+        debug_put_char(s[i])
+        i = i + 1
+    end while
+end debug_print
+
+debug_print_hex: (val: u64) -> none =
+    debug_print("0x")
+    mut shift: u64 = 60
+    mut done := false
+    while not done do
+        nibble := u8((val >> shift) & 0xF)
+        mut ch: u8 = u8(87) + nibble
+        if nibble < 10 then
+            ch = u8(48) + nibble
+        end if
+        debug_put_char(ch)
+        if shift == 0 then
+            done = true
+        else
+            shift = shift - 4
+        end if
+    end while
+end debug_print_hex
+
+debug_print_dec: (val: u64) -> none =
+    if val == 0 then
+        debug_put_char(u8(48))
+        return
+    end if
+    mut buf: [24]u8 = zeroed
+    mut n: u64 = val
+    mut count: usize = 0
+    while n > 0 do
+        digit := u8(n % 10)
+        buf[count] = u8(48) + digit
+        count = count + 1
+        n = n / 10
+    end while
+    while count > 0 do
+        count = count - 1
+        debug_put_char(buf[count])
+    end while
+end debug_print_dec
+
+print_slot_region: (label: []u8, start_slot: u64, end_slot: u64) -> none =
+    debug_print("  ")
+    debug_print(label)
+    debug_print("[")
+    debug_print_dec(start_slot)
+    debug_print("..")
+    debug_print_dec(end_slot)
+    debug_print(")  (")
+    debug_print_dec(end_slot - start_slot)
+    debug_print(" slots)\n")
+end print_slot_region
+
+dump_bootinfo: (bi: u64) -> none =
+    ipc_buf := read_u64(bi + 0x20)
+    empty_start := read_u64(bi + 0x28)
+    empty_end := read_u64(bi + 0x30)
+    img_frames_start := read_u64(bi + 0x48)
+    img_frames_end := read_u64(bi + 0x50)
+    img_paging_start := read_u64(bi + 0x58)
+    img_paging_end := read_u64(bi + 0x60)
+    cnode_bits := read_u64(bi + 0x88)
+    ut_start := read_u64(bi + 0x98)
+    ut_end := read_u64(bi + 0xA0)
+
+    debug_print("seL4_BootInfo @ ")
+    debug_print_hex(bi)
+    debug_print("\n")
+
+    debug_print("  IPC buffer:        ")
+    debug_print_hex(ipc_buf)
+    debug_print("\n")
+
+    debug_print("  Root CNode size:   2^")
+    debug_print_dec(cnode_bits)
+    debug_print(" (")
+    debug_print_dec(u64(1) << cnode_bits)
+    debug_print(" slots)\n")
+
+    print_slot_region("Empty CSlots:      ", empty_start, empty_end)
+    print_slot_region("User image frames: ", img_frames_start, img_frames_end)
+    print_slot_region("User image paging: ", img_paging_start, img_paging_end)
+    print_slot_region("Untyped caps:      ", ut_start, ut_end)
+
+    ut_count := ut_end - ut_start
+    ut_list_base := bi + 0xA8
+    mut ram_count: u64 = 0
+    mut dev_count: u64 = 0
+    mut ram_bytes: u64 = 0
+
+    debug_print("\nRAM Untyped Regions:\n")
+    mut i: u64 = 0
+    while i < ut_count do
+        desc := ut_list_base + (i * 16)
+        paddr := read_u64(desc)
+        size_bits := u64(read_u8(desc + 8))
+        is_device := read_u8(desc + 9)
+        if is_device == 0 then
+            ram_count = ram_count + 1
+            size := u64(1) << size_bits
+            ram_bytes = ram_bytes + size
+            debug_print("  cap ")
+            debug_print_dec(ut_start + i)
+            debug_print(": paddr=")
+            debug_print_hex(paddr)
+            debug_print(" size=2^")
+            debug_print_dec(size_bits)
+            debug_print(" (")
+            debug_print_dec(size / 1024)
+            debug_print(" KiB)\n")
+        else
+            dev_count = dev_count + 1
+        end if
+        i = i + 1
+    end while
+
+    debug_print("\nSummary: ")
+    debug_print_dec(ram_count)
+    debug_print(" RAM untypeds (")
+    debug_print_dec(ram_bytes / (1024 * 1024))
+    debug_print(" MiB), ")
+    debug_print_dec(dev_count)
+    debug_print(" device untypeds.\n")
+end dump_bootinfo
+
+link(symbol: "landin_root_main")
+public root_main: (bootinfo: u64) -> none =
+    debug_print("\n========================================\n")
+    debug_print("  Landin-OS: pure Landin root task alive\n")
+    debug_print("========================================\n")
+    dump_bootinfo(bootinfo)
+    while true do
+    end while
+end root_main
+
+public main: () -> (code: i32) =
+    code = 0
+end main
