@@ -22,8 +22,11 @@ virtio_dev_blk: u32 = 2
 virtio_reg_magic: u64 = 0x000
 virtio_reg_version: u64 = 0x004
 virtio_reg_device_id: u64 = 0x008
+virtio_reg_dev_feat: u64 = 0x010
+virtio_reg_dev_feat_sel: u64 = 0x014
 virtio_reg_drv_feat: u64 = 0x020
 virtio_reg_drv_feat_sel: u64 = 0x024
+virtio_blk_f_flush: u32 = 0x200 -- VIRTIO_BLK_F_FLUSH (bit 9)
 virtio_reg_queue_sel: u64 = 0x030
 virtio_reg_queue_num: u64 = 0x038
 virtio_reg_queue_ready: u64 = 0x044
@@ -76,8 +79,11 @@ virtio_blk_init: (dev: u64, dma_paddr: u64) -> (ok: bool) =
     sel4.mmio_write_u32(dev + virtio_reg_status, 0)
     sel4.mmio_write_u32(dev + virtio_reg_status, 1)
     sel4.mmio_write_u32(dev + virtio_reg_status, 3)
+    -- Negotiate VIRTIO_BLK_F_FLUSH (bit 9) if offered by the device
+    sel4.mmio_write_u32(dev + virtio_reg_dev_feat_sel, 0)
+    dev_f0 := sel4.mmio_read_u32(dev + virtio_reg_dev_feat)
     sel4.mmio_write_u32(dev + virtio_reg_drv_feat_sel, 0)
-    sel4.mmio_write_u32(dev + virtio_reg_drv_feat, 0)
+    sel4.mmio_write_u32(dev + virtio_reg_drv_feat, dev_f0 & virtio_blk_f_flush)
     sel4.mmio_write_u32(dev + virtio_reg_drv_feat_sel, 1)
     sel4.mmio_write_u32(dev + virtio_reg_drv_feat, 1)
     sel4.mmio_write_u32(dev + virtio_reg_status, 11)
@@ -351,11 +357,16 @@ public app_main: (ipc_buf: u64) -> none =
                             end while
                         end if
                     end while
+                    mut flush_ok := true
                     if length == 1 then
-                        _ = virtio_blk_flush(ipc_buf, dev, dma_paddr)
+                        flush_ok = virtio_blk_flush(ipc_buf, dev, dma_paddr)
                         kicks = kicks + 1
                     end if
-                    rep_st = ipc.status_ok
+                    if flush_ok then
+                        rep_st = ipc.status_ok
+                    else
+                        rep_st = ipc.status_io_err
+                    end if
                     rep_mr1 = completed
                     rep_mr2 = kicks
                 end if

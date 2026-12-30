@@ -33,8 +33,9 @@ sb_a_vaddr: u64 = 0x40002400
 sb_b_vaddr: u64 = 0x40002600
 data_vaddr: u64 = 0x40002800 -- 1024-byte CoW data extent staging (2 x 512 B sectors)
 snap_tree_vaddr: u64 = 0x40003000 -- 8 KiB snapshot tree staging (snap-cat, rollback, GC)
-gc_bitmap_vaddr: u64 = 0x40005000 -- 256-byte live-block bitmap (2048 sectors)
+gc_bitmap_vaddr: u64 = 0x40005000 -- 256-byte active live-block bitmap (2048 sectors)
 gc_state_vaddr: u64 = 0x40005100 -- +0: cursor, +8: live_blks, +16: last_reclaimed, +24: gc_runs, +32: batches, +40: sectors, +48: kicks
+gc_stage_bmp_vaddr: u64 = 0x40005200 -- 256-byte staging bitmap for atomic GC rebuild
 write_tmp_vaddr: u64 = 0x40005800 -- 1024-byte write payload staging
 backup_tree_vaddr: u64 = 0x40006000 -- 8 KiB transactional rollback backup of active tree
 backup_sb_vaddr: u64 = 0x40002180 -- 64-byte transactional rollback backup of sb_state
@@ -44,7 +45,7 @@ extent_size: u64 = 1024 -- 2 sectors per Kdat extent
 max_extents_per_file: u64 = 8 -- up to 8 KiB multi-block files
 max_file_size: u64 = 8192
 max_chunk_bytes: u64 = 800
-gefs_magic: u64 = 0x4745465353474E32 -- "GEFSSGN2"
+gefs_magic: u64 = 0x4745465353474E33 -- "GEFSSGN3" (tree_hash@+40, sb_hash@+48)
 gefs_tree_blocks: u64 = 16 -- 8 KiB CoW tree root = 16 x 512 B sectors
 gefs_tree_bytes: u64 = 8192
 gc_max_sectors: u64 = 2000
@@ -272,11 +273,12 @@ try_mount_sb: (ipc_buf: u64, sb_addr: u64, sb_state: u64) -> (ok: bool) =
         ok = false
         return
     end if
-    if not blk_read_batch(ipc_buf, root_blk, gefs_tree_blocks, tree_vaddr) then
-        ok = false
-        return
-    end if
-    if fnv1a_64(tree_vaddr, gefs_tree_bytes) <> expected_tree_hash then
+    if not blk_read_batch(ipc_buf, root_blk, gefs_tree_blocks, tree_vaddr) or fnv1a_64(tree_vaddr, gefs_tree_bytes) <> expected_tree_hash then
+        mut z: u64 = 0
+        while z < gefs_tree_bytes do
+            sel4.write_u64(tree_vaddr + z, 0)
+            z = z + 8
+        end while
         ok = false
         return
     end if
@@ -292,39 +294,51 @@ end try_mount_sb
 -- Mark-and-Sweep Live-Block Bitmap & Crash-Safe CoW Allocator
 -- ============================================================================
 
-bmp_clear: () -> none =
+bmp_clear_in: (base: u64) -> none =
     mut i: u64 = 0
     while i < 256 do
-        sel4.write_u64(gc_bitmap_vaddr + i, 0)
+        sel4.write_u64(base + i, 0)
         i = i + 8
     end while
-end bmp_clear
+end bmp_clear_in
 
-bmp_set: (sec: u64) -> none =
+bmp_set_in: (base: u64, sec: u64) -> none =
     if sec >= 2048 then
         return
     end if
-    word_addr := gc_bitmap_vaddr + ((sec / 64) * 8)
+    word_addr := base + ((sec / 64) * 8)
     bit: u64 = u64(1) << (sec & 63)
     sel4.write_u64(word_addr, sel4.read_u64(word_addr) | bit)
-end bmp_set
+end bmp_set_in
 
-bmp_get: (sec: u64) -> (used: bool) =
+bmp_get_in: (base: u64, sec: u64) -> (used: bool) =
     if sec >= 2048 then
         used = true
         return
     end if
-    word_addr := gc_bitmap_vaddr + ((sec / 64) * 8)
+    word_addr := base + ((sec / 64) * 8)
     bit: u64 = u64(1) << (sec & 63)
     used = (sel4.read_u64(word_addr) & bit) <> 0
+end bmp_get_in
+
+bmp_mark_range_in: (base: u64, start_sec: u64, count: u64) -> none =
+    mut i: u64 = 0
+    while i < count do
+        bmp_set_in(base, start_sec + i)
+        i = i + 1
+    end while
+end bmp_mark_range_in
+
+bmp_clear: () -> none =
+    bmp_clear_in(gc_bitmap_vaddr)
+end bmp_clear
+
+bmp_get: (sec: u64) -> (used: bool) =
+    used = bmp_get_in(gc_bitmap_vaddr, sec)
 end bmp_get
 
 bmp_mark_range: (start_sec: u64, count: u64) -> none =
-    mut i: u64 = 0
-    while i < count do
-        bmp_set(start_sec + i)
-        i = i + 1
-    end while
+    bmp_mark_range_in(gc_bitmap_vaddr, start_sec, count)
 end bmp_mark_range
 
 gefs_alloc_blocks: (sb_state: u64, count: u64) -> (blk: u64) =
@@ -365,15 +379,14 @@ gefs_alloc_blocks: (sb_state: u64, count: u64) -> (blk: u64) =
     blk = 0
 end gefs_alloc_blocks
 
--- Mark all reachable blocks: A/B superblocks, active 16-sector root, active Kdat
--- extents, alternate valid A/B recovery generation, and every Ksnap root + Kdat extents.
--- Aborts (returns `false`) if any snapshot tree read or checksum verification fails.
+-- Mark all reachable blocks into `gc_stage_bmp_vaddr` and publish into `gc_bitmap_vaddr`
+-- ONLY after every root (active, alternate A/B, and all Ksnaps) succeeds!
 gefs_rebuild_bitmap: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (ok: bool) =
-    bmp_clear()
-    bmp_mark_range(0, 2)
+    bmp_clear_in(gc_stage_bmp_vaddr)
+    bmp_mark_range_in(gc_stage_bmp_vaddr, 0, 2)
     active_root := sel4.read_u64(sb_state + 16)
     if active_root >= 2 then
-        bmp_mark_range(active_root, gefs_tree_blocks)
+        bmp_mark_range_in(gc_stage_bmp_vaddr, active_root, gefs_tree_blocks)
     end if
     mut i: u64 = 0
     while i < max_kv_entries do
@@ -381,7 +394,7 @@ gefs_rebuild_bitmap: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (ok: bool) 
         if sel4.read_u64(e + kv_tag) == ktag_dat then
             dblk := sel4.read_u64(e + kv_aux1)
             if dblk >= 2 then
-                bmp_mark_range(dblk, 2)
+                bmp_mark_range_in(gc_stage_bmp_vaddr, dblk, 2)
             end if
         end if
         i = i + 1
@@ -393,7 +406,7 @@ gefs_rebuild_bitmap: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (ok: bool) 
             alt_root := sel4.read_u64(sb_b_vaddr + 16)
             alt_hash := sel4.read_u64(sb_b_vaddr + 40)
             if alt_root >= 2 and (alt_root + gefs_tree_blocks) <= gc_max_sectors then
-                bmp_mark_range(alt_root, gefs_tree_blocks)
+                bmp_mark_range_in(gc_stage_bmp_vaddr, alt_root, gefs_tree_blocks)
                 if blk_read_batch(ipc_buf, alt_root, gefs_tree_blocks, snap_tree_vaddr) and fnv1a_64(snap_tree_vaddr, gefs_tree_bytes) == alt_hash then
                     mut j: u64 = 0
                     while j < max_kv_entries do
@@ -401,7 +414,7 @@ gefs_rebuild_bitmap: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (ok: bool) 
                         if sel4.read_u64(se + kv_tag) == ktag_dat then
                             sdblk := sel4.read_u64(se + kv_aux1)
                             if sdblk >= 2 then
-                                bmp_mark_range(sdblk, 2)
+                                bmp_mark_range_in(gc_stage_bmp_vaddr, sdblk, 2)
                             end if
                         end if
                         j = j + 1
@@ -417,7 +430,7 @@ gefs_rebuild_bitmap: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (ok: bool) 
             sroot := sel4.read_u64(e + kv_qid)
             shash := sel4.read_u64(e + kv_aux1)
             if sroot >= 2 then
-                bmp_mark_range(sroot, gefs_tree_blocks)
+                bmp_mark_range_in(gc_stage_bmp_vaddr, sroot, gefs_tree_blocks)
                 if disk_ok then
                     if not blk_read_batch(ipc_buf, sroot, gefs_tree_blocks, snap_tree_vaddr) or fnv1a_64(snap_tree_vaddr, gefs_tree_bytes) <> shash then
                         ok = false
@@ -429,7 +442,7 @@ gefs_rebuild_bitmap: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (ok: bool) 
                         if sel4.read_u64(se + kv_tag) == ktag_dat then
                             sdblk := sel4.read_u64(se + kv_aux1)
                             if sdblk >= 2 then
-                                bmp_mark_range(sdblk, 2)
+                                bmp_mark_range_in(gc_stage_bmp_vaddr, sdblk, 2)
                             end if
                         end if
                         j = j + 1
@@ -438,6 +451,12 @@ gefs_rebuild_bitmap: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (ok: bool) 
             end if
         end if
         i = i + 1
+    end while
+    -- All roots verified: atomically publish staged bitmap into active `gc_bitmap_vaddr`!
+    mut w: u64 = 0
+    while w < 256 do
+        sel4.write_u64(gc_bitmap_vaddr + w, sel4.read_u64(gc_stage_bmp_vaddr + w))
+        w = w + 8
     end while
     hi := sel4.read_u64(sb_state + 32)
     mut live: u64 = 0
@@ -462,7 +481,7 @@ end gefs_rebuild_bitmap
 -- and update `sb_state` ONLY after the superblock write succeeds!
 gefs_commit: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (ok: bool) =
     if not disk_ok then
-        ok = true
+        ok = false
         return
     end if
     gen := sel4.read_u64(sb_state + 8) + 1
@@ -916,7 +935,7 @@ public app_main: (ipc_buf: u64) -> none =
     if not mounted then
         -- Format ONLY if disk is genuinely blank (both superblock sectors all-zero);
         -- refuse to silently reformat a corrupt or incompatible non-blank disk!
-        if (not disk_ok) or (ok_a and ok_b and is_blank_sector(sb_a_vaddr) and is_blank_sector(sb_b_vaddr)) then
+        if ok_a and ok_b and is_blank_sector(sb_a_vaddr) and is_blank_sector(sb_b_vaddr) then
             bmp_clear()
             bmp_mark_range(0, 2)
             sel4.write_u64(gc_state_vaddr + 0, 2)
@@ -938,14 +957,22 @@ public app_main: (ipc_buf: u64) -> none =
             sel4.write_u64(sb_state + 32, 2)
             seed_gefs_file(ipc_buf, sb_state, "README.txt", "Welcome to Signet! gefs CoW B-tree (Kent/Kdat/Kxattr/Ksnap/Kup).\n", disk_ok)
             seed_gefs_file(ipc_buf, sb_state, "hello.ldn", "public main: () -> (code: i32) = code = 0 end main\n", disk_ok)
-            _ = gefs_commit(ipc_buf, sb_state, disk_ok)
+            if not gefs_commit(ipc_buf, sb_state, disk_ok) then
+                disk_ok = false
+            end if
         else
-            -- Non-blank unrecognized/corrupt disk: stay read-only to prevent data loss
+            -- Non-blank unrecognized/corrupt disk or I/O error: stay strictly read-only
             disk_ok = false
         end if
     end if
-    _ = gefs_rebuild_bitmap(ipc_buf, sb_state, disk_ok)
-    sel4.write_u64(gc_state_vaddr + 0, sel4.read_u64(sb_state + 32))
+    if disk_ok then
+        if not gefs_rebuild_bitmap(ipc_buf, sb_state, disk_ok) then
+            -- Failed mount-time GC bitmap rebuild: refuse writes to protect snapshots
+            disk_ok = false
+        else
+            sel4.write_u64(gc_state_vaddr + 0, sel4.read_u64(sb_state + 32))
+        end if
+    end if
 
     scratch := ipc_buf + sel4.ipc_scratch_offset
     payload := ipc_buf + ipc.payload_offset
@@ -1453,8 +1480,10 @@ public app_main: (ipc_buf: u64) -> none =
                                 i = i + 1
                             end while
                             -- Copy current active tree's Ksnap entries into restored tree
+                            -- (fail cleanly if restored tree has no room, never silently drop!)
+                            mut snap_fit := true
                             i = 0
-                            while i < max_kv_entries do
+                            while i < max_kv_entries and snap_fit do
                                 ce := tree_vaddr + (i * kv_stride)
                                 if sel4.read_u64(ce + kv_tag) == ktag_snap then
                                     mut dst_slot: u64 = 0
@@ -1468,21 +1497,28 @@ public app_main: (ipc_buf: u64) -> none =
                                             sel4.write_u64(de + w, sel4.read_u64(ce + w))
                                             w = w + 8
                                         end while
+                                    else
+                                        snap_fit = false
                                     end if
                                 end if
                                 i = i + 1
                             end while
-                            mut z: u64 = 0
-                            while z < gefs_tree_bytes do
-                                sel4.write_u64(tree_vaddr + z, sel4.read_u64(snap_tree_vaddr + z))
-                                z = z + 8
-                            end while
-                            if gefs_commit(ipc_buf, sb_state, disk_ok) then
-                                rep_st = ipc.status_ok
-                                rep_mr1 = sel4.read_u64(sb_state + 8)
+                            if snap_fit then
+                                mut z: u64 = 0
+                                while z < gefs_tree_bytes do
+                                    sel4.write_u64(tree_vaddr + z, sel4.read_u64(snap_tree_vaddr + z))
+                                    z = z + 8
+                                end while
+                                if gefs_commit(ipc_buf, sb_state, disk_ok) then
+                                    rep_st = ipc.status_ok
+                                    rep_mr1 = sel4.read_u64(sb_state + 8)
+                                else
+                                    txn_rollback(sb_state)
+                                    rep_st = ipc.status_io_err
+                                end if
                             else
                                 txn_rollback(sb_state)
-                                rep_st = ipc.status_io_err
+                                rep_st = ipc.status_invalid_op
                             end if
                         else
                             rep_st = ipc.status_io_err
@@ -1562,7 +1598,7 @@ public app_main: (ipc_buf: u64) -> none =
             if (badge & ipc.cap_right_wo) == 0 then
                 rep_st = ipc.status_perm_denied
             else
-                if gefs_rebuild_bitmap(ipc_buf, sb_state, disk_ok) then
+                if disk_ok and gefs_rebuild_bitmap(ipc_buf, sb_state, disk_ok) then
                     reclaimed := sel4.read_u64(gc_state_vaddr + 16)
                     sel4.write_u64(gc_state_vaddr + 24, sel4.read_u64(gc_state_vaddr + 24) + 1)
                     mut pos: u64 = 0
