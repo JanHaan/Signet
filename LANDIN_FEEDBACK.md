@@ -21,4 +21,9 @@ Notes on Landin / `refine` ergonomics and missing capabilities encountered while
 - **Workaround:** Added a 1-instruction `mul_wrap` helper using `assembler.block("mul {r}, {x}, {y}", ...)`.
 - **Desired:** Explicit wrapping arithmetic operators or stdlib/builtin intrinsics (e.g. `wrapping_mul`, `wrapping_add`, `wrapping_sub`, or `*%` / `+%`) that work in freestanding builds without inline assembly.
 
+## 5. `platform/signet` target & `hosted` stdlib support
+- **Current state:** `refine` targets hosted Linux/macOS (`linux-arm64`, etc.) or bare-metal firmware targets, so Signet userland binaries (`shell.elf`, `edit.elf`, `vfsd.elf`, and eventually self-hosted `refine.elf`) cannot use Landin's `hosted` standard library (console I/O, filesystem, process spawning, memory allocation) without compiling against Linux syscalls that don't exist on seL4.
+- **Workaround:** Every Signet binary currently implements a custom `_start` naked stub, links `-nostdlib`, and calls Signet's `lib/sel4` + `lib/ipc` directly.
+- **Desired:** A first-class `platform/signet` backend in Landin's runtime/stdlib implementing the `hosted` capability surface atop Signet's capability IPC (`OP_READ`/`OP_WRITE`/`OP_LIST`/`OP_STAT`/`OP_SPAWN`/`OP_WAIT`) and `.signet.caps` manifests, enabling unmodified hosted Landin programs — and eventually the `refine` compiler itself — to run natively on Signet.
+
 

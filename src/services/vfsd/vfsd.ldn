@@ -123,6 +123,7 @@ blk_read_batch: (ipc_buf: u64, start_sec: u64, count: u64, dst: u64) -> (ok: boo
         ok = false
         return
     end if
+    kicks := sel4.read_u64(scratch + 32)
     mut all_ok := true
     mut got: u64 = 0
     while sring.cq_has_work(sring_vaddr) do
@@ -142,6 +143,7 @@ blk_read_batch: (ipc_buf: u64, start_sec: u64, count: u64, dst: u64) -> (ok: boo
         end while
         sel4.write_u64(gc_state_vaddr + 32, sel4.read_u64(gc_state_vaddr + 32) + 1)
         sel4.write_u64(gc_state_vaddr + 40, sel4.read_u64(gc_state_vaddr + 40) + count)
+        sel4.write_u64(gc_state_vaddr + 48, sel4.read_u64(gc_state_vaddr + 48) + kicks)
         ok = true
     else
         ok = false
@@ -176,6 +178,7 @@ blk_write_batch: (ipc_buf: u64, start_sec: u64, count: u64, src: u64) -> (ok: bo
         ok = false
         return
     end if
+    kicks := sel4.read_u64(scratch + 32)
     mut all_ok := true
     mut got: u64 = 0
     while sring.cq_has_work(sring_vaddr) do
@@ -189,6 +192,7 @@ blk_write_batch: (ipc_buf: u64, start_sec: u64, count: u64, src: u64) -> (ok: bo
     if all_ok and got == count then
         sel4.write_u64(gc_state_vaddr + 32, sel4.read_u64(gc_state_vaddr + 32) + 1)
         sel4.write_u64(gc_state_vaddr + 40, sel4.read_u64(gc_state_vaddr + 40) + count)
+        sel4.write_u64(gc_state_vaddr + 48, sel4.read_u64(gc_state_vaddr + 48) + kicks)
         ok = true
     else
         ok = false
@@ -1557,7 +1561,9 @@ public app_main: (ipc_buf: u64) -> none =
                     pos = append_dec(payload, pos, sel4.read_u64(gc_state_vaddr + 32))
                     pos = append_str(payload, pos, " batches (")
                     pos = append_dec(payload, pos, sel4.read_u64(gc_state_vaddr + 40))
-                    pos = append_str(payload, pos, " sectors)\n")
+                    pos = append_str(payload, pos, " sectors, ")
+                    pos = append_dec(payload, pos, sel4.read_u64(gc_state_vaddr + 48))
+                    pos = append_str(payload, pos, " VirtIO kicks)\n")
                     rep_st = ipc.status_ok
                     rep_mr1 = pos
                     rep_len = ipc.inline_msg_len(pos)
