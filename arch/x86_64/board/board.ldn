@@ -240,5 +240,5 @@ public ps_banner: () -> (s: []u8) =
 end ps_banner
 
 public caps_header: () -> (s: []u8) =
-    s = "PID  Binary     State    CSpace & Slab (x86_64)\n  1  uartd.elf  running  COM1 IOPort 0x3F8..0x3FF + IOAPIC IRQ 4\n  2  blkd.elf   running  virtio-blk-pci BAR0 + 16K DMA + sring + IRQ\n  3  9pd.elf    running  virtio-9p-pci BAR0 + 16K DMA (/host)\n  4  vfsd.elf   running  gefs CoW B-tree + sring + blk_ep\n  5  shell.elf  running  uart, vfs(RW/RO), procmgr, blk, 9p\n"
+    s = "PID  Binary     State    CSpace & Slab (x86_64)\n  1  uartd.elf  running  COM1 IOPort 0x3F8..0x3FF + IOAPIC IRQ 4\n  2  blkd.elf   running  virtio-blk-pci BAR0 + 16K DMA + sring + IRQ\n  3  9pd.elf    running  virtio-9p-pci BAR0 + 16K DMA + IRQ (/host)\n  4  vfsd.elf   running  gefs CoW B-tree + sring + blk_ep\n  5  shell.elf  running  uart, vfs(RW/RO), procmgr, blk, 9p\n"
 end caps_header

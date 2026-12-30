@@ -30,11 +30,12 @@ Signet uses a Nix flake (`flake.nix`) providing `cmake`, `ninja`, `aarch64` & `x
 # 1. Clone seL4 dependencies into third_party/ (if not already present)
 #    third_party/seL4, third_party/seL4_tools, third_party/util_libs
 
-# 2. Configure, build, and boot in QEMU (aarch64 — full gefs + virtio-blk + virtio-9p + IRQ stack)
+# 2. Configure, build, and boot in QEMU (defaults to host architecture)
 nix develop --command make run
 
-# 3. Configure, build, and boot in QEMU (x86_64 / pc99 — IOAPIC IRQ-4 COM1 + VirtIO-PCI blkd + sring + gefs vfsd + slabs + shell)
-nix develop --command make run-x86_64
+# 3. Or explicitly select a target architecture (`aarch64` or `x86_64`)
+nix develop --command make ARCH=aarch64 run
+nix develop --command make ARCH=x86_64 run
 ```
 
 Inside the Signet shell (`signet>`), type `help` to explore commands:

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(signet C ASM)
 
-set(SIGNET_ARCH "aarch64" CACHE STRING "Target architecture: aarch64 or x86_64")
+set(SIGNET_ARCH "${CMAKE_HOST_SYSTEM_PROCESSOR}" CACHE STRING "Target architecture: aarch64 or x86_64")
 set(KERNEL_PATH "${CMAKE_CURRENT_SOURCE_DIR}/third_party/seL4" CACHE PATH "")
 set(ELF_LOADER_PATH "${CMAKE_CURRENT_SOURCE_DIR}/third_party/seL4_tools/elfloader-tool" CACHE PATH "")
 set(CMAKE_TOOL_PATH "${CMAKE_CURRENT_SOURCE_DIR}/third_party/seL4_tools/cmake-tool" CACHE PATH "")
@@ -12,26 +12,27 @@ set(KernelDebugBuild ON CACHE BOOL "" FORCE)
 set(KernelPrinting ON CACHE BOOL "" FORCE)
 set(KernelVerificationBuild OFF CACHE BOOL "" FORCE)
 
-if(SIGNET_ARCH STREQUAL "x86_64")
-    set(KernelArch x86 CACHE STRING "" FORCE)
-    set(KernelSel4Arch x86_64 CACHE STRING "" FORCE)
-    set(KernelPlatform pc99 CACHE STRING "" FORCE)
-    set(KernelSupportPCID OFF CACHE BOOL "" FORCE)
-    set(SIGNET_REFINE_TARGET "linux-x86-64")
-    set(SIGNET_CC "x86_64-unknown-linux-gnu-gcc")
-    set(SIGNET_OBJCOPY "x86_64-unknown-linux-gnu-objcopy")
-    set(SIGNET_OBJCOPY_FMT "elf64-x86-64")
-    set(SIGNET_OBJCOPY_ARCH "i386:x86-64")
-else()
+set(SIGNET_CC "${CROSS_COMPILER_PREFIX}gcc")
+set(SIGNET_OBJCOPY "${CROSS_COMPILER_PREFIX}objcopy")
+
+if(SIGNET_ARCH STREQUAL "aarch64")
     set(KernelArch arm CACHE STRING "" FORCE)
     set(KernelSel4Arch aarch64 CACHE STRING "" FORCE)
     set(KernelPlatform qemu-arm-virt CACHE STRING "" FORCE)
     set(ElfloaderImage "elf" CACHE STRING "" FORCE)
     set(SIGNET_REFINE_TARGET "linux-arm64")
-    set(SIGNET_CC "gcc")
-    set(SIGNET_OBJCOPY "objcopy")
     set(SIGNET_OBJCOPY_FMT "elf64-littleaarch64")
     set(SIGNET_OBJCOPY_ARCH "aarch64")
+elseif(SIGNET_ARCH STREQUAL "x86_64")
+    set(KernelArch x86 CACHE STRING "" FORCE)
+    set(KernelSel4Arch x86_64 CACHE STRING "" FORCE)
+    set(KernelPlatform pc99 CACHE STRING "" FORCE)
+    set(KernelSupportPCID OFF CACHE BOOL "" FORCE)
+    set(SIGNET_REFINE_TARGET "linux-x86-64")
+    set(SIGNET_OBJCOPY_FMT "elf64-x86-64")
+    set(SIGNET_OBJCOPY_ARCH "i386:x86-64")
+else()
+    message(FATAL_ERROR "Unsupported SIGNET_ARCH='${SIGNET_ARCH}'. Supported: aarch64, x86_64")
 endif()
 
 # Stage arch-specific `signet/lib` root mapping `sel4` and `board` to `arch/<arch>/`
@@ -48,7 +49,7 @@ include(application_settings)
 
 add_subdirectory("${KERNEL_PATH}" seL4)
 add_subdirectory("${KERNEL_PATH}/libsel4" libsel4)
-if(NOT SIGNET_ARCH STREQUAL "x86_64")
+if(SIGNET_ARCH STREQUAL "aarch64")
     add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/util_libs/libcpio" libcpio)
     add_subdirectory("${ELF_LOADER_PATH}" elfloader-tool)
 endif()
@@ -112,26 +113,14 @@ function(add_signet_app NAME SRC_DIR)
 endfunction()
 
 # Hardware drivers selected per platform; services & apps are 100% arch-independent
-if(SIGNET_ARCH STREQUAL "x86_64")
-    add_signet_app(uartd  "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/uart16550")
-    add_signet_app(blkd   "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/virtio_pci_blk")
-    add_signet_app(ninepd "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/virtio_pci_9p")
-    set(PLATFORM_INITRD_FILES uartd.elf blkd.elf ninepd.elf)
-    set(PLATFORM_INITRD_DEPS
-        "${CMAKE_CURRENT_BINARY_DIR}/uartd.elf"
-        "${CMAKE_CURRENT_BINARY_DIR}/blkd.elf"
-        "${CMAKE_CURRENT_BINARY_DIR}/ninepd.elf"
-    )
-else()
+if(SIGNET_ARCH STREQUAL "aarch64")
     add_signet_app(uartd  "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/pl011")
     add_signet_app(blkd   "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/virtio_mmio_blk")
     add_signet_app(ninepd "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/virtio_mmio_9p")
-    set(PLATFORM_INITRD_FILES uartd.elf blkd.elf ninepd.elf)
-    set(PLATFORM_INITRD_DEPS
-        "${CMAKE_CURRENT_BINARY_DIR}/uartd.elf"
-        "${CMAKE_CURRENT_BINARY_DIR}/blkd.elf"
-        "${CMAKE_CURRENT_BINARY_DIR}/ninepd.elf"
-    )
+elseif(SIGNET_ARCH STREQUAL "x86_64")
+    add_signet_app(uartd  "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/uart16550")
+    add_signet_app(blkd   "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/virtio_pci_blk")
+    add_signet_app(ninepd "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/virtio_pci_9p")
 endif()
 
 add_signet_app(vfsd  "${CMAKE_CURRENT_SOURCE_DIR}/src/services/vfsd")
@@ -139,9 +128,11 @@ add_signet_app(hello "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
 add_signet_app(edit  "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
 add_signet_app(shell "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
 
-set(INITRD_FILES ${PLATFORM_INITRD_FILES} vfsd.elf hello.elf edit.elf shell.elf)
+set(INITRD_FILES uartd.elf blkd.elf ninepd.elf vfsd.elf hello.elf edit.elf shell.elf)
 set(INITRD_DEPS
-    ${PLATFORM_INITRD_DEPS}
+    "${CMAKE_CURRENT_BINARY_DIR}/uartd.elf"
+    "${CMAKE_CURRENT_BINARY_DIR}/blkd.elf"
+    "${CMAKE_CURRENT_BINARY_DIR}/ninepd.elf"
     "${CMAKE_CURRENT_BINARY_DIR}/vfsd.elf"
     "${CMAKE_CURRENT_BINARY_DIR}/hello.elf"
     "${CMAKE_CURRENT_BINARY_DIR}/edit.elf"

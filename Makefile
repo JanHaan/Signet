@@ -1,38 +1,33 @@
-BUILD_DIR := build/sel4
-IMAGE     := $(BUILD_DIR)/images/landin_root-image-arm-qemu-arm-virt
+HOST_ARCH := $(shell uname -m)
+ARCH      ?= $(HOST_ARCH)
 
-BUILD_X64     := build/sel4-x86_64
-KERNEL_X64    := $(BUILD_X64)/images/kernel-x86_64-pc99
-ROOT_X64      := $(BUILD_X64)/images/landin_root-image-x86_64-pc99
+BUILD_DIR := build/$(ARCH)
+DISK_IMG  := build/disk.img
 
-.PHONY: all configure build run configure-x86_64 build-x86_64 run-x86_64 clean
+ifeq ($(ARCH),$(HOST_ARCH))
+CMAKE_CC_ARGS := -DCMAKE_C_COMPILER=gcc -DCMAKE_ASM_COMPILER=gcc
+else
+CMAKE_CC_ARGS := -DCROSS_COMPILER_PREFIX=$(ARCH)-unknown-linux-gnu- -DCMAKE_C_COMPILER=$(ARCH)-unknown-linux-gnu-gcc -DCMAKE_ASM_COMPILER=$(ARCH)-unknown-linux-gnu-gcc
+endif
+
+.PHONY: all configure build run clean
 
 all: build
 
 configure:
-	cmake -G Ninja -B $(BUILD_DIR) -S .
+	cmake -G Ninja -B $(BUILD_DIR) -S . -DSIGNET_ARCH=$(ARCH) $(CMAKE_CC_ARGS)
 
 build: $(BUILD_DIR)/build.ninja
 	ninja -C $(BUILD_DIR)
 
 $(BUILD_DIR)/build.ninja: CMakeLists.txt
-	cmake -G Ninja -B $(BUILD_DIR) -S .
-
-configure-x86_64:
-	cmake -G Ninja -B $(BUILD_X64) -S . -DSIGNET_ARCH=x86_64 -DCROSS_COMPILER_PREFIX=x86_64-unknown-linux-gnu-
-
-build-x86_64: $(BUILD_X64)/build.ninja
-	ninja -C $(BUILD_X64)
-
-$(BUILD_X64)/build.ninja: CMakeLists.txt
-	cmake -G Ninja -B $(BUILD_X64) -S . -DSIGNET_ARCH=x86_64 -DCROSS_COMPILER_PREFIX=x86_64-unknown-linux-gnu-
-
-DISK_IMG  := build/disk.img
+	cmake -G Ninja -B $(BUILD_DIR) -S . -DSIGNET_ARCH=$(ARCH) $(CMAKE_CC_ARGS)
 
 $(DISK_IMG):
 	mkdir -p build
 	dd if=/dev/zero of=$(DISK_IMG) bs=1024 count=1024 status=none
 
+ifeq ($(ARCH),aarch64)
 run: build $(DISK_IMG)
 	qemu-system-aarch64 \
 		-machine virt \
@@ -44,9 +39,9 @@ run: build $(DISK_IMG)
 		-device virtio-blk-device,drive=hd0 \
 		-virtfs local,path=.,mount_tag=host0,security_model=none,id=host0 \
 		-device virtio-9p-device,fsdev=host0,mount_tag=host0 \
-		-kernel $(IMAGE)
-
-run-x86_64: build-x86_64 $(DISK_IMG)
+		-kernel $(BUILD_DIR)/images/landin_root-image-arm-qemu-arm-virt
+else ifeq ($(ARCH),x86_64)
+run: build $(DISK_IMG)
 	qemu-system-x86_64 \
 		-machine pc \
 		-cpu max \
@@ -56,8 +51,11 @@ run-x86_64: build-x86_64 $(DISK_IMG)
 		-device virtio-blk-pci,drive=hd0 \
 		-virtfs local,path=.,mount_tag=host0,security_model=none,id=host0 \
 		-device virtio-9p-pci,fsdev=host0,mount_tag=host0 \
-		-kernel $(KERNEL_X64) \
-		-initrd $(ROOT_X64)
+		-kernel $(BUILD_DIR)/images/kernel-x86_64-pc99 \
+		-initrd $(BUILD_DIR)/images/landin_root-image-x86_64-pc99
+else
+$(error Unsupported ARCH='$(ARCH)'. Supported: aarch64, x86_64)
+endif
 
 clean:
 	rm -rf build
