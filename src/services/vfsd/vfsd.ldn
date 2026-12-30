@@ -1358,58 +1358,159 @@ public app_main: (ipc_buf: u64) -> none =
             end if
         end if
 
-        -- OP_STAT
+        -- OP_STAT: mr1 == 0 -> gefs filesystem telemetry; mr1 > 0 -> per-node stat summary
         if op == ipc.op_stat then
-            mut n_ent: u64 = 0
-            mut n_dat: u64 = 0
-            mut n_xattr: u64 = 0
-            mut n_snap: u64 = 0
-            mut n_up: u64 = 0
-            mut i: u64 = 0
-            while i < max_kv_entries do
-                t := sel4.read_u64(tree_vaddr + (i * kv_stride) + kv_tag)
-                if t == ktag_ent then
-                    n_ent = n_ent + 1
+            if (badge & ipc.cap_right_ro) == 0 then
+                rep_st = ipc.status_perm_denied
+            else
+                if arg1 > 0 then
+                    plen := arg1
+                    if plen > max_path_len or plen > recv_bytes then
+                        rep_st = ipc.status_not_found
+                    else
+                        idx := resolve_path_in(tree_vaddr, payload, plen)
+                        if idx < max_kv_entries then
+                            e := tree_vaddr + (idx * kv_stride)
+                            nqid := sel4.read_u64(e + kv_qid)
+                            nsize := sel4.read_u64(e + kv_aux0)
+                            npqid := sel4.read_u64(e + kv_aux1)
+                            nkind := sel4.read_u64(e + kv_aux2)
+                            mut n_ext: u64 = 0
+                            mut n_xat: u64 = 0
+                            mut n_ch: u64 = 0
+                            mut i: u64 = 0
+                            while i < max_kv_entries do
+                                ce := tree_vaddr + (i * kv_stride)
+                                ct := sel4.read_u64(ce + kv_tag)
+                                if ct == ktag_dat and sel4.read_u64(ce + kv_qid) == nqid then
+                                    n_ext = n_ext + 1
+                                end if
+                                if ct == ktag_xattr and sel4.read_u64(ce + kv_qid) == nqid then
+                                    n_xat = n_xat + 1
+                                end if
+                                if ct == ktag_ent and sel4.read_u64(ce + kv_aux1) == nqid then
+                                    n_ch = n_ch + 1
+                                end if
+                                i = i + 1
+                            end while
+                            mut pos: u64 = 0
+                            pos = append_str(payload, pos, "  Kind:     ")
+                            if nkind == kind_dir then
+                                pos = append_str(payload, pos, "directory (Kup parent=")
+                                pos = append_dec(payload, pos, npqid)
+                                pos = append_str(payload, pos, ", entries=")
+                                pos = append_dec(payload, pos, n_ch)
+                                pos = append_str(payload, pos, ")\n")
+                            else
+                                pos = append_str(payload, pos, "file\n  Size:     ")
+                                pos = append_dec(payload, pos, nsize)
+                                pos = append_str(payload, pos, " bytes (")
+                                pos = append_dec(payload, pos, n_ext)
+                                pos = append_str(payload, pos, " Kdat extents, FNV-1a)\n")
+                            end if
+                            pos = append_str(payload, pos, "  QID:      ")
+                            pos = append_dec(payload, pos, nqid)
+                            pos = append_str(payload, pos, " (parent=")
+                            pos = append_dec(payload, pos, npqid)
+                            pos = append_str(payload, pos, ")\n  CapPerms: ")
+                            if (badge & ipc.cap_right_rw) == ipc.cap_right_rw then
+                                pos = append_str(payload, pos, "RW (badge=3)\n")
+                            else
+                                if (badge & ipc.cap_right_ro) <> 0 then
+                                    pos = append_str(payload, pos, "RO (badge=1, write-attenuated)\n")
+                                else
+                                    pos = append_str(payload, pos, "WO (badge=2)\n")
+                                end if
+                            end if
+                            pos = append_str(payload, pos, "  Kxattrs:  ")
+                            pos = append_dec(payload, pos, n_xat)
+                            pos = append_str(payload, pos, "\n")
+                            i = 0
+                            while i < max_kv_entries and pos < 760 do
+                                ce := tree_vaddr + (i * kv_stride)
+                                if sel4.read_u64(ce + kv_tag) == ktag_xattr and sel4.read_u64(ce + kv_qid) == nqid then
+                                    pos = append_str(payload, pos, "    ")
+                                    kl := sel4.read_u64(ce + kv_klen)
+                                    mut k: u64 = 0
+                                    while k < kl and k < max_key_len do
+                                        sel4.write_u8(payload + pos, sel4.read_u8(ce + kv_key + k))
+                                        pos = pos + 1
+                                        k = k + 1
+                                    end while
+                                    pos = append_str(payload, pos, "=")
+                                    vl := sel4.read_u64(ce + kv_aux0)
+                                    k = 0
+                                    while k < vl and k < max_xattr_val do
+                                        sel4.write_u8(payload + pos, sel4.read_u8(ce + kv_val + k))
+                                        pos = pos + 1
+                                        k = k + 1
+                                    end while
+                                    sel4.write_u8(payload + pos, ascii_lf)
+                                    pos = pos + 1
+                                end if
+                                i = i + 1
+                            end while
+                            rep_st = ipc.status_ok
+                            rep_mr1 = pos
+                            rep_mr2 = nsize
+                            rep_len = ipc.inline_msg_len(pos)
+                        else
+                            rep_st = ipc.status_not_found
+                        end if
+                    end if
+                else
+                    mut n_ent: u64 = 0
+                    mut n_dat: u64 = 0
+                    mut n_xattr: u64 = 0
+                    mut n_snap: u64 = 0
+                    mut n_up: u64 = 0
+                    mut i: u64 = 0
+                    while i < max_kv_entries do
+                        t := sel4.read_u64(tree_vaddr + (i * kv_stride) + kv_tag)
+                        if t == ktag_ent then
+                            n_ent = n_ent + 1
+                        end if
+                        if t == ktag_dat then
+                            n_dat = n_dat + 1
+                        end if
+                        if t == ktag_xattr then
+                            n_xattr = n_xattr + 1
+                        end if
+                        if t == ktag_snap then
+                            n_snap = n_snap + 1
+                        end if
+                        if t == ktag_up then
+                            n_up = n_up + 1
+                        end if
+                        i = i + 1
+                    end while
+                    mut pos: u64 = 0
+                    pos = append_str(payload, pos, "Signet gefs CoW B-tree (Kent/Kdat/Kxattr/Ksnap/Kup):\n  Generation:   ")
+                    pos = append_dec(payload, pos, sel4.read_u64(sb_state + 8))
+                    pos = append_str(payload, pos, "\n  CoW root blk: ")
+                    pos = append_dec(payload, pos, sel4.read_u64(sb_state + 16))
+                    pos = append_str(payload, pos, "\n  High-water:   ")
+                    pos = append_dec(payload, pos, sel4.read_u64(sb_state + 32))
+                    pos = append_str(payload, pos, "\n  Alloc cursor: ")
+                    pos = append_dec(payload, pos, sel4.read_u64(gc_state_vaddr + 0))
+                    pos = append_str(payload, pos, "\n  Kent / Kup:   ")
+                    pos = append_dec(payload, pos, n_ent)
+                    pos = append_str(payload, pos, " / ")
+                    pos = append_dec(payload, pos, n_up)
+                    pos = append_str(payload, pos, "\n  Kdat extents: ")
+                    pos = append_dec(payload, pos, n_dat)
+                    pos = append_str(payload, pos, "\n  Kxattrs:      ")
+                    pos = append_dec(payload, pos, n_xattr)
+                    pos = append_str(payload, pos, "\n  Ksnaps / GC:  ")
+                    pos = append_dec(payload, pos, n_snap)
+                    pos = append_str(payload, pos, " / ")
+                    pos = append_dec(payload, pos, sel4.read_u64(gc_state_vaddr + 24))
+                    pos = append_str(payload, pos, "\n")
+                    rep_st = ipc.status_ok
+                    rep_mr1 = pos
+                    rep_len = ipc.inline_msg_len(pos)
                 end if
-                if t == ktag_dat then
-                    n_dat = n_dat + 1
-                end if
-                if t == ktag_xattr then
-                    n_xattr = n_xattr + 1
-                end if
-                if t == ktag_snap then
-                    n_snap = n_snap + 1
-                end if
-                if t == ktag_up then
-                    n_up = n_up + 1
-                end if
-                i = i + 1
-            end while
-            mut pos: u64 = 0
-            pos = append_str(payload, pos, "Signet gefs CoW B-tree (Kent/Kdat/Kxattr/Ksnap/Kup):\n  Generation:   ")
-            pos = append_dec(payload, pos, sel4.read_u64(sb_state + 8))
-            pos = append_str(payload, pos, "\n  CoW root blk: ")
-            pos = append_dec(payload, pos, sel4.read_u64(sb_state + 16))
-            pos = append_str(payload, pos, "\n  High-water:   ")
-            pos = append_dec(payload, pos, sel4.read_u64(sb_state + 32))
-            pos = append_str(payload, pos, "\n  Alloc cursor: ")
-            pos = append_dec(payload, pos, sel4.read_u64(gc_state_vaddr + 0))
-            pos = append_str(payload, pos, "\n  Kent / Kup:   ")
-            pos = append_dec(payload, pos, n_ent)
-            pos = append_str(payload, pos, " / ")
-            pos = append_dec(payload, pos, n_up)
-            pos = append_str(payload, pos, "\n  Kdat extents: ")
-            pos = append_dec(payload, pos, n_dat)
-            pos = append_str(payload, pos, "\n  Kxattrs:      ")
-            pos = append_dec(payload, pos, n_xattr)
-            pos = append_str(payload, pos, "\n  Ksnaps / GC:  ")
-            pos = append_dec(payload, pos, n_snap)
-            pos = append_str(payload, pos, " / ")
-            pos = append_dec(payload, pos, sel4.read_u64(gc_state_vaddr + 24))
-            pos = append_str(payload, pos, "\n")
-            rep_st = ipc.status_ok
-            rep_mr1 = pos
-            rep_len = ipc.inline_msg_len(pos)
+            end if
         end if
 
         reply_tag := sel4.msg_info_new(0, 0, 0, rep_len)
