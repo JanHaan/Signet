@@ -51,10 +51,13 @@ op_close: u64 = 8
 
 status_ok: u64 = 0
 status_invalid_op: u64 = 1
+status_not_found: u64 = 2
+status_perm_denied: u64 = 3
 status_would_block: u64 = 4
 
 pl011_paddr: u64 = 0x09000000
 pl011_vaddr: u64 = 0x30000000
+vfs_vaddr: u64 = 0x40000000
 
 -- ============================================================================
 -- Low-level Memory & Debug Console Primitives
@@ -409,6 +412,386 @@ console_write: (ipc_buf: u64, console_cap: u64, s: []u8) -> none =
     sel4_syscall_raw(sys_call, console_cap, tag, op_write, 0, n, 0, scratch)
 end console_write
 
+console_write_buf: (ipc_buf: u64, console_cap: u64, buf_addr: u64, n: u64) -> none =
+    if n == 0 then
+        return
+    end if
+    scratch := ipc_buf + 0x800
+    payload_base := ipc_buf + 40
+    mut i: u64 = 0
+    while i < n do
+        write_u8(payload_base + i, read_u8(buf_addr + i))
+        i = i + 1
+    end while
+    msg_words := 4 + ((n + 7) / 8)
+    tag := msg_info_new(0, 0, 0, msg_words)
+    sel4_syscall_raw(sys_call, console_cap, tag, op_write, 0, n, 0, scratch)
+end console_write_buf
+
+console_getc: (ipc_buf: u64, console_cap: u64) -> (ch: u8) =
+    scratch := ipc_buf + 0x800
+    payload_base := ipc_buf + 40
+    tag := msg_info_new(0, 0, 0, 3)
+    mut got := false
+    ch = 0
+    while not got do
+        sel4_syscall_raw(sys_call, console_cap, tag, op_read, 0, 1, 0, scratch)
+        st_code := read_u64(scratch + 16)
+        n := read_u64(scratch + 24)
+        if st_code == status_ok and n > 0 then
+            ch = read_u8(payload_base)
+            got = true
+        end if
+    end while
+end console_getc
+
+-- ============================================================================
+-- Phase 2b: In-Memory Capability VFS (vfsd) + /proc Cap Inspector
+-- ============================================================================
+
+mem_eq: (a: u64, a_len: u64, b: u64, b_len: u64) -> (eq: bool) =
+    if a_len <> b_len then
+        eq = false
+        return
+    end if
+    mut i: u64 = 0
+    while i < a_len do
+        if read_u8(a + i) <> read_u8(b + i) then
+            eq = false
+            return
+        end if
+        i = i + 1
+    end while
+    eq = true
+end mem_eq
+
+vfs_seed_file: (slot_idx: u64, name: []u8, content: []u8) -> none =
+    base := vfs_vaddr + (slot_idx * 1024)
+    write_u64(base + 0, 1)
+    write_u64(base + 8, u64(lenof content))
+    write_u64(base + 16, u64(lenof name))
+    mut i: usize = 0
+    while i < lenof name do
+        write_u8(base + 24 + u64(i), name[i])
+        i = i + 1
+    end while
+    i = 0
+    while i < lenof content do
+        write_u8(base + 64 + u64(i), content[i])
+        i = i + 1
+    end while
+end vfs_seed_file
+
+link(symbol: "vfsd_entry")
+public vfsd_entry: (ipc_buf: u64) -> none =
+    -- Seed initial files + synthetic proc/caps
+    vfs_seed_file(0, "README.txt", "Welcome to Landin-OS! Capability-native aarch64 OS atop raw seL4.\n")
+    vfs_seed_file(1, "hello.ldn", "public main: () -> (code: i32) = code = 0 end main\n")
+    vfs_seed_file(2, "proc/caps", "Process   CSpace (attenuated)\n  uartd   slot 1 = uart_ep (PL011 MMIO 0x09000000)\n  vfsd    slot 1 = vfs_ep  (16 KiB tmpfs + /proc)\n  shell   slot 1 = uart_ep, slot 2 = vfs(RW), slot 3 = vfs(RO)\n")
+
+    scratch := ipc_buf + 0x800
+    payload_base := ipc_buf + 40
+
+    sel4_syscall_raw(sys_recv, 1, 0, 0, 0, 0, 0, scratch)
+    while true do
+        badge := read_u64(scratch + 0)
+        op := read_u64(scratch + 16)
+        arg1 := read_u64(scratch + 24)
+        arg2 := read_u64(scratch + 32)
+
+        mut rep_status: u64 = status_invalid_op
+        mut rep_mr1: u64 = 0
+        mut rep_len: u64 = 2
+
+        if op == op_list then
+            mut out_pos: u64 = 0
+            mut s: u64 = 0
+            while s < 16 do
+                base := vfs_vaddr + (s * 1024)
+                if read_u64(base + 0) <> 0 then
+                    nlen := read_u64(base + 16)
+                    mut k: u64 = 0
+                    while k < nlen and out_pos < 880 do
+                        write_u8(payload_base + out_pos, read_u8(base + 24 + k))
+                        out_pos = out_pos + 1
+                        k = k + 1
+                    end while
+                    write_u8(payload_base + out_pos, u8(10))
+                    out_pos = out_pos + 1
+                end if
+                s = s + 1
+            end while
+            rep_status = status_ok
+            rep_mr1 = out_pos
+            rep_len = 4 + ((out_pos + 7) / 8)
+        end if
+
+        if op == op_read then
+            name_len := arg1
+            rep_status = status_not_found
+            mut s: u64 = 0
+            while s < 16 do
+                base := vfs_vaddr + (s * 1024)
+                if read_u64(base + 0) <> 0 then
+                    nlen := read_u64(base + 16)
+                    if mem_eq(payload_base, name_len, base + 24, nlen) then
+                        dlen := read_u64(base + 8)
+                        mut k: u64 = 0
+                        while k < dlen and k < 896 do
+                            write_u8(payload_base + k, read_u8(base + 64 + k))
+                            k = k + 1
+                        end while
+                        rep_status = status_ok
+                        rep_mr1 = k
+                        rep_len = 4 + ((k + 7) / 8)
+                        s = 16
+                    end if
+                end if
+                s = s + 1
+            end while
+        end if
+
+        if op == op_write then
+            -- Enforce unforgeable seL4 badge write right (bit 1 = Write)
+            if (badge & 2) == 0 then
+                rep_status = status_perm_denied
+            else
+                name_len := arg1
+                data_len := arg2
+                mut target: u64 = 16
+                mut free_slot: u64 = 16
+                mut s: u64 = 0
+                while s < 16 do
+                    base := vfs_vaddr + (s * 1024)
+                    if read_u64(base + 0) <> 0 then
+                        if mem_eq(payload_base, name_len, base + 24, read_u64(base + 16)) then
+                            target = s
+                            s = 16
+                        end if
+                    else
+                        if free_slot == 16 then
+                            free_slot = s
+                        end if
+                    end if
+                    s = s + 1
+                end while
+                if target == 16 then
+                    target = free_slot
+                end if
+                if target < 16 then
+                    base := vfs_vaddr + (target * 1024)
+                    write_u64(base + 0, 1)
+                    write_u64(base + 8, data_len)
+                    write_u64(base + 16, name_len)
+                    mut k: u64 = 0
+                    while k < name_len and k < 40 do
+                        write_u8(base + 24 + k, read_u8(payload_base + k))
+                        k = k + 1
+                    end while
+                    k = 0
+                    while k < data_len and k < 850 do
+                        write_u8(base + 64 + k, read_u8(payload_base + name_len + k))
+                        k = k + 1
+                    end while
+                    rep_status = status_ok
+                    rep_mr1 = data_len
+                else
+                    rep_status = status_invalid_op
+                end if
+            end if
+        end if
+
+        reply_tag := msg_info_new(0, 0, 0, rep_len)
+        sel4_syscall_raw(sys_reply_recv, 1, reply_tag, rep_status, rep_mr1, 0, 0, scratch)
+    end while
+end vfsd_entry
+
+get_vfsd_addr: () -> (fn_addr: u64) =
+    fn_addr = assembler.block(
+        "adrp {r}, vfsd_entry\nadd {r}, {r}, :lo12:vfsd_entry",
+        out r: u64 at general
+    )
+end get_vfsd_addr
+
+-- ============================================================================
+-- Phase 2c: Interactive Landin Shell (over uartd + vfsd)
+-- ============================================================================
+
+buf_starts_with: (buf: u64, buf_len: u64, prefix: []u8) -> (ok: bool) =
+    plen := u64(lenof prefix)
+    if buf_len < plen then
+        ok = false
+        return
+    end if
+    mut i: usize = 0
+    while i < lenof prefix do
+        if read_u8(buf + u64(i)) <> prefix[i] then
+            ok = false
+            return
+        end if
+        i = i + 1
+    end while
+    ok = true
+end buf_starts_with
+
+shell_cat: (ipc_buf: u64, vfs_cap: u64, name_addr: u64, name_len: u64) -> none =
+    scratch := ipc_buf + 0x800
+    payload_base := ipc_buf + 40
+    mut i: u64 = 0
+    while i < name_len do
+        write_u8(payload_base + i, read_u8(name_addr + i))
+        i = i + 1
+    end while
+    tag := msg_info_new(0, 0, 0, 4 + ((name_len + 7) / 8))
+    sel4_syscall_raw(sys_call, vfs_cap, tag, op_read, name_len, 0, 0, scratch)
+    st_code := read_u64(scratch + 16)
+    n := read_u64(scratch + 24)
+    if st_code == status_ok then
+        -- Copy out of payload_base before calling console_write_buf (which reuses payload_base)
+        tmp := ipc_buf + 0xA00
+        mut k: u64 = 0
+        while k < n and k < 512 do
+            write_u8(tmp + k, read_u8(payload_base + k))
+            k = k + 1
+        end while
+        console_write_buf(ipc_buf, 1, tmp, k)
+    else
+        console_write(ipc_buf, 1, "not found\n")
+    end if
+end shell_cat
+
+shell_write_cmd: (ipc_buf: u64, vfs_cap: u64, args_addr: u64, args_len: u64) -> none =
+    -- Split "<name> <text>" at first space
+    mut sp: u64 = 0
+    while sp < args_len and read_u8(args_addr + sp) <> u8(32) do
+        sp = sp + 1
+    end while
+    if sp == 0 or sp >= args_len then
+        console_write(ipc_buf, 1, "usage: write <file> <text>\n")
+        return
+    end if
+    name_len := sp
+    data_start := sp + 1
+    data_len := (args_len - data_start) + 1 -- +1 for trailing newline
+    scratch := ipc_buf + 0x800
+    payload_base := ipc_buf + 40
+    mut i: u64 = 0
+    while i < name_len do
+        write_u8(payload_base + i, read_u8(args_addr + i))
+        i = i + 1
+    end while
+    mut j: u64 = 0
+    while (data_start + j) < args_len do
+        write_u8(payload_base + name_len + j, read_u8(args_addr + data_start + j))
+        j = j + 1
+    end while
+    write_u8(payload_base + name_len + j, u8(10))
+    total := name_len + data_len
+    tag := msg_info_new(0, 0, 0, 4 + ((total + 7) / 8))
+    sel4_syscall_raw(sys_call, vfs_cap, tag, op_write, name_len, data_len, 0, scratch)
+    st_code := read_u64(scratch + 16)
+    if st_code == status_ok then
+        console_write(ipc_buf, 1, "ok\n")
+    else
+        if st_code == status_perm_denied then
+            console_write(ipc_buf, 1, "ERR_PERM_DENIED (read-only capability!)\n")
+        else
+            console_write(ipc_buf, 1, "write error\n")
+        end if
+    end if
+end shell_write_cmd
+
+link(symbol: "shell_entry")
+public shell_entry: (ipc_buf: u64) -> none =
+    console_write(ipc_buf, 1, "\n========================================\n")
+    console_write(ipc_buf, 1, "  Landin-OS Shell (uartd + vfsd + /proc)\n")
+    console_write(ipc_buf, 1, "  Commands: help, ls, cat, write, ro-write, caps\n")
+    console_write(ipc_buf, 1, "========================================\n")
+
+    line_buf := ipc_buf + 0xC00
+    scratch := ipc_buf + 0x800
+    payload_base := ipc_buf + 40
+
+    while true do
+        console_write(ipc_buf, 1, "landin> ")
+        mut line_len: u64 = 0
+        mut done := false
+        while not done do
+            ch := console_getc(ipc_buf, 1)
+            if ch == u8(13) or ch == u8(10) then
+                console_write(ipc_buf, 1, "\n")
+                done = true
+            else
+                if (ch == u8(127) or ch == u8(8)) and line_len > 0 then
+                    line_len = line_len - 1
+                    console_write(ipc_buf, 1, "\x08 \x08")
+                else
+                    if ch >= u8(32) and ch < u8(127) and line_len < 120 then
+                        write_u8(line_buf + line_len, ch)
+                        line_len = line_len + 1
+                        console_write_buf(ipc_buf, 1, line_buf + line_len - 1, 1)
+                    end if
+                end if
+            end if
+        end while
+
+        if line_len > 0 then
+            if buf_starts_with(line_buf, line_len, "help") then
+                console_write(ipc_buf, 1, "  ls                 list VFS files\n")
+                console_write(ipc_buf, 1, "  cat <file>         read file via vfsd\n")
+                console_write(ipc_buf, 1, "  write <f> <txt>    write via RW cap (slot 2)\n")
+                console_write(ipc_buf, 1, "  ro-write <f> <t>   attempt write via RO cap (slot 3)\n")
+                console_write(ipc_buf, 1, "  caps               inspect /proc/caps\n")
+            else
+                if buf_starts_with(line_buf, line_len, "ls") then
+                    tag := msg_info_new(0, 0, 0, 2)
+                    sel4_syscall_raw(sys_call, 2, tag, op_list, 0, 0, 0, scratch)
+                    n := read_u64(scratch + 24)
+                    tmp := ipc_buf + 0xA00
+                    mut k: u64 = 0
+                    while k < n and k < 512 do
+                        write_u8(tmp + k, read_u8(payload_base + k))
+                        k = k + 1
+                    end while
+                    console_write_buf(ipc_buf, 1, tmp, k)
+                else
+                    if buf_starts_with(line_buf, line_len, "caps") then
+                        tmp := ipc_buf + 0xD00
+                        p: []u8 = "proc/caps"
+                        mut k: usize = 0
+                        while k < lenof p do
+                            write_u8(tmp + u64(k), p[k])
+                            k = k + 1
+                        end while
+                        shell_cat(ipc_buf, 2, tmp, u64(lenof p))
+                    else
+                        if buf_starts_with(line_buf, line_len, "cat ") then
+                            shell_cat(ipc_buf, 2, line_buf + 4, line_len - 4)
+                        else
+                            if buf_starts_with(line_buf, line_len, "write ") then
+                                shell_write_cmd(ipc_buf, 2, line_buf + 6, line_len - 6)
+                            else
+                                if buf_starts_with(line_buf, line_len, "ro-write ") then
+                                    shell_write_cmd(ipc_buf, 3, line_buf + 9, line_len - 9)
+                                else
+                                    console_write(ipc_buf, 1, "unknown command (try 'help')\n")
+                                end if
+                            end if
+                        end if
+                    end if
+                end if
+            end if
+        end if
+    end while
+end shell_entry
+
+get_shell_addr: () -> (fn_addr: u64) =
+    fn_addr = assembler.block(
+        "adrp {r}, shell_entry\nadd {r}, {r}, :lo12:shell_entry",
+        out r: u64 at general
+    )
+end get_shell_addr
+
 -- Find and retype a 4 KiB device MMIO frame at target_paddr from BootInfo
 alloc_device_frame: (st: u64, bi: u64, target_paddr: u64) -> (frame_cap: u64) =
     ipc_buf := read_u64(st + 0)
@@ -722,8 +1105,27 @@ public root_main: (bi: u64) -> none =
             _ = spawn_child(st, get_uartd_addr(), uart_cnode, 4)
 
             -- Talk to uartd using our 8-op Capability Protocol (OP_WRITE)!
-            console_write(ipc_buf, uart_ep, "[uartd] HELLO FROM ISOLATED PL011 MMIO DRIVER (via OP_WRITE IPC)!\n")
-            console_write(ipc_buf, uart_ep, "[uartd] Zero kernel DebugPutChar calls used for these lines.\n")
+            console_write(ipc_buf, uart_ep, "[uartd] PL011 MMIO driver online.\n")
+
+            -- 8. Phase 2b: Map 16 KiB VFS backing store and spawn isolated vfsd
+            mut p: u64 = 0
+            while p < 4 do
+                vf := alloc_object(st, obj_small_page, 12)
+                _ = map_page(st, cap_init_vspace, vf, vfs_vaddr + (p * 4096), rights_rw)
+                p = p + 1
+            end while
+            vfs_ep := alloc_object(st, obj_endpoint, 4)
+            vfs_cnode := alloc_object(st, obj_cnode, 4)
+            _ = sel4_cnode_mint(ipc_buf, vfs_cnode, 1, 4, cap_init_cnode, vfs_ep, 64, rights_all, 0)
+            _ = spawn_child(st, get_vfsd_addr(), vfs_cnode, 4)
+
+            -- 9. Phase 2c: Spawn interactive Landin Shell with attenuated CSpace:
+            --    slot 1 = uart_ep, slot 2 = vfs_ep (badge 3 = RW), slot 3 = vfs_ep (badge 1 = RO)
+            shell_cnode := alloc_object(st, obj_cnode, 4)
+            _ = sel4_cnode_mint(ipc_buf, shell_cnode, 1, 4, cap_init_cnode, uart_ep, 64, rights_all, 0)
+            _ = sel4_cnode_mint(ipc_buf, shell_cnode, 2, 4, cap_init_cnode, vfs_ep, 64, rights_all, 3)
+            _ = sel4_cnode_mint(ipc_buf, shell_cnode, 3, 4, cap_init_cnode, vfs_ep, 64, rights_all, 1)
+            _ = spawn_child(st, get_shell_addr(), shell_cnode, 4)
         end if
     end if
 
