@@ -228,15 +228,6 @@ p9_clunk: (dev: u64, dma_paddr: u64, fid: u64) -> none =
     _ = p9_rpc(dev, dma_paddr, 11)
 end p9_clunk
 
-link(symbol: "_start")
-public extern(naked) user_start: () -> none =
-    assembler.block("""
-        bl app_main
-    1:
-        b 1b
-    """)
-end user_start
-
 link(symbol: "app_main")
 public app_main: (ipc_buf: u64) -> none =
     dma_paddr := sel4.read_u64(dma_vaddr + dma_off_paddr)

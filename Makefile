@@ -46,12 +46,14 @@ run: build $(DISK_IMG)
 		-device virtio-9p-device,fsdev=host0,mount_tag=host0 \
 		-kernel $(IMAGE)
 
-run-x86_64: build-x86_64
+run-x86_64: build-x86_64 $(DISK_IMG)
 	qemu-system-x86_64 \
 		-machine pc \
 		-cpu max \
 		-m 512 \
 		-nographic \
+		-drive file=$(DISK_IMG),if=none,format=raw,id=hd0 \
+		-device virtio-blk-pci,drive=hd0 \
 		-kernel $(KERNEL_X64) \
 		-initrd $(ROOT_X64)
 

@@ -1,0 +1,13 @@
+--  Signet Userland Entrypoint (`aarch64`, pure Landin).
+link(symbol: "_start")
+public extern(naked) user_start: () -> none =
+    assembler.block("""
+        bl app_main
+    1:
+        b 1b
+    """)
+end user_start
+
+public main: () -> (code: i32) =
+    code = 0
+end main

@@ -629,3 +629,33 @@ end irq_handler_ack
 public signal: (ipc_buf: u64, ntfn: u64) -> none =
     syscall_raw(sys_nb_send, ntfn, 0, 0, 0, 0, 0, ipc_buf + ipc_scratch_offset)
 end signal
+
+-- ============================================================================
+-- Arch-Independent Paging Wrappers (shared by `lib/rootcore`)
+-- ============================================================================
+
+public asid_pool_assign: (ipc_buf: u64, asid_pool: u64, vspace: u64) -> (err: u64) =
+    err = arm_asid_pool_assign(ipc_buf, asid_pool, vspace)
+end asid_pool_assign
+
+public page_map: (ipc_buf: u64, frame: u64, vspace: u64, vaddr: u64, rights: u64, attr: u64) -> (err: u64) =
+    err = arm_page_map(ipc_buf, frame, vspace, vaddr, rights, attr)
+end page_map
+
+public page_unmap: (ipc_buf: u64, frame: u64) -> (err: u64) =
+    err = arm_page_unmap(ipc_buf, frame)
+end page_unmap
+
+public page_unify_instruction: (ipc_buf: u64, frame: u64, start_offset: u64, end_offset: u64) -> (err: u64) =
+    err = arm_page_unify_instruction(ipc_buf, frame, start_offset, end_offset)
+end page_unify_instruction
+
+public pt_obj_type_for_bits: (bits_left: u64) -> (obj_type: u64) =
+    _ = bits_left
+    obj_type = obj_page_table
+end pt_obj_type_for_bits
+
+public pt_map_for_bits: (ipc_buf: u64, bits_left: u64, pt: u64, vspace: u64, vaddr: u64) -> (err: u64) =
+    _ = bits_left
+    err = arm_page_table_map(ipc_buf, pt, vspace, vaddr)
+end pt_map_for_bits

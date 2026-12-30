@@ -8,13 +8,13 @@ Every driver, filesystem, and userland application runs in its own hardware-isol
 
 ## Highlights
 
-- **Pure Freestanding Landin on Raw seL4 (`aarch64` & `x86_64`):** Hand-written seL4 syscall/ABI bindings ([lib/sel4/sel4.ldn](lib/sel4/sel4.ldn), [lib/sel4_x86_64/sel4.ldn](lib/sel4_x86_64/sel4.ldn)), arch-independent userland (`shell.elf`, `edit.elf`, `hello.elf`, `vfsd.elf`), and zero C runtime.
-- **Minimal TCB & Per-Process Untyped Slabs ([src/root/main.ldn](src/root/main.ldn)):** `root` / `procmgr` unpacks a USTAR `tar` initrd, boots isolated services, and serves non-blocking `OP_SPAWN`, `OP_WAIT` (`CNodeSaveCaller`), `OP_PS`, and live dynamic `/proc/caps` (`OP_CAPS`). Dynamic processes allocate all kernel objects from reusable **256 KiB untyped slabs** for 100% physical RAM reclamation via a single `CNodeRevoke`.
-- **Isolated Drivers & Services (standalone W^X ELF64 binaries):**
-  - `uartd.elf` — PL011 UART driver with bound hardware IRQ 33 (`IRQControl_Get` + `TCB_BindNotification`) and lock-free `sring` RX ring.
-  - `blkd.elf` — VirtIO-MMIO v2 block driver (`virtio-blk`) with DMA.
-  - `ninepd.elf` — VirtIO-MMIO v2 Plan 9 `9P2000.L` driver (`virtio-9p`) mounting a live host directory at `/host`.
-  - `vfsd.elf` — **`gefs`-style CoW B-tree** persistent filesystem atop `blkd.elf`: alternating A/B atomic superblocks, 64-bit FNV-1a checksums, multi-block `Kdat` extents, hierarchical `Kup` directories, `Kxattr` extended attributes, O(1) `Ksnap` snapshots (`snap`, `snap-ls`, `snap-cat`, `snap-rollback`), and mark-and-sweep dead-block GC (`fsgc`).
+- **Pure Freestanding Landin on Raw seL4 (`aarch64` & `x86_64`, zero `.S` files):** Hand-written pure-Landin seL4 syscall/ABI bindings ([arch/aarch64/sel4/sel4.ldn](arch/aarch64/sel4/sel4.ldn), [arch/x86_64/sel4/sel4.ldn](arch/x86_64/sel4/sel4.ldn)), naked `_start` / `_sel4_start` stubs, arch-independent `src/root/main.ldn` + [lib/rootcore/rootcore.ldn](lib/rootcore/rootcore.ldn), and zero C runtime.
+- **Minimal TCB & Per-Process Untyped Slabs ([src/root/main.ldn](src/root/main.ldn), [lib/rootcore/rootcore.ldn](lib/rootcore/rootcore.ldn)):** One unified arch-independent `root` / `procmgr` unpacks a USTAR `tar` initrd, delegates hardware setup to `arch/<arch>/board/board.ldn`, boots isolated services, and serves non-blocking `OP_SPAWN`, `OP_WAIT` (`CNodeSaveCaller`), `OP_PS`, and live dynamic `/proc/caps` (`OP_CAPS`). Dynamic processes allocate all kernel objects from reusable **256 KiB untyped slabs** for 100% physical RAM reclamation via a single `CNodeRevoke`.
+- **Isolated Hardware Drivers & Services (standalone W^X ELF64 binaries, organized by hardware device):**
+  - `src/drivers/pl011` (`aarch64`) / `src/drivers/uart16550` (`x86_64`) — IRQ-driven serial console (`uartd.elf`) on GIC IRQ 33 / IOAPIC IRQ 4 with bound seL4 `Notification` (0% idle CPU).
+  - `src/drivers/virtio_mmio_blk` (`aarch64`) / `src/drivers/virtio_pci_blk` (`x86_64`) — IRQ-driven VirtIO block driver (`blkd.elf`) with DMA, 4× multi-descriptor batching, and shared-memory `sring` VMO.
+  - `src/drivers/virtio_mmio_9p` (`aarch64`) — VirtIO-MMIO v2 Plan 9 `9P2000.L` driver (`ninepd.elf`) mounting a live host directory at `/host`.
+  - `src/services/vfsd` (arch-independent) — **`gefs`-style CoW B-tree** persistent filesystem atop `blkd.elf` + `sring`: alternating A/B atomic superblocks, 64-bit FNV-1a checksums, multi-block `Kdat` extents, hierarchical `Kup` directories, `Kxattr` extended attributes, O(1) `Ksnap` snapshots (`snap`, `snap-ls`, `snap-cat`, `snap-rollback`), and mark-and-sweep dead-block GC (`fsgc`).
 - **Isolated Userland Apps:**
   - `shell.elf` — Interactive shell with policy-attenuated launcher (`run --ro` / `run --rw`), concurrent background jobs (`run ... &`, `wait <job>`), bidirectional `cp` (`/host` ↔ `/`), and `gefs` snapshot/xattr/GC tools.
   - `edit.elf` — Terminal text editor demonstrating capability attenuation (`run --ro edit` vs `run --rw edit`).
@@ -33,7 +33,7 @@ Signet uses a Nix flake (`flake.nix`) providing `cmake`, `ninja`, `aarch64` & `x
 # 2. Configure, build, and boot in QEMU (aarch64 — full gefs + virtio-blk + virtio-9p + IRQ stack)
 nix develop --command make run
 
-# 3. Configure, build, and boot in QEMU (x86_64 / pc99 — COM1 uartd + slabs + procmgr + shell)
+# 3. Configure, build, and boot in QEMU (x86_64 / pc99 — IOAPIC IRQ-4 COM1 + VirtIO-PCI blkd + sring + gefs vfsd + slabs + shell)
 nix develop --command make run-x86_64
 ```
 

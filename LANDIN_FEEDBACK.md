@@ -28,7 +28,7 @@ Notes on Landin / `refine` ergonomics and missing capabilities encountered while
 
 ## 6. `x86_64` inline `assembler.block` ergonomics for `syscall` ABI
 - **Current state:** On `x86_64`, seL4's `syscall` instruction clobbers `%rsp` (requiring `movq %rsp, %rbx; syscall; movq %rbx, %rsp`), but ordinary `assembler.block` rejects naming `%rsp` (`L0330`) and forbids `call` (`L0330`), while `extern(naked)` requires a `() -> none` signature (`L0345`).
-- **Workaround:** Placed the 30-line `_sel4_x64_syscall_raw` and `_sel4_x64_debug_put_char` trampolines in `lib/sel4_x86_64/syscall_x86_64.S` and called them cleanly from Landin via `extern(c) link(symbol: "...")`.
-- **Desired:** Allow saving/restoring `%rsp` across `syscall` (or allow `extern(naked)` with typed ABI parameters) so `x86_64` microkernel syscall bindings can be 100% pure Landin just like `aarch64` (`svc #0`).
+- **Workaround:** Defined `extern(naked) () -> none` trampolines (`link(symbol: "_sel4_x64_syscall_raw")`) directly inside pure Landin (`arch/x86_64/sel4/sel4.ldn`) and called them via `extern(c) link(symbol: "_sel4_x64_syscall_raw")` — eliminating all `.S` files completely, at the cost of a small extra `call`/`ret` trampoline.
+- **Desired:** Allow saving/restoring `%rsp` across `syscall` in ordinary `assembler.block` (or allow `extern(naked)` with typed ABI parameters) so `x86_64` syscalls can be inlined directly like `aarch64` (`svc #0`).
 
 

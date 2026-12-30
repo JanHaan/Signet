@@ -1,0 +1,408 @@
+--  Signet Isolated Hardware Driver: VirtIO-PCI Block Device (`blkd_x86_64.elf`).
+--
+--  Runs in its own isolated x86_64 VSpace (W^X) holding ONLY an attenuated
+--  seL4 `X86IOPort` capability for the VirtIO-PCI BAR0 I/O port range, a
+--  contiguous 16 KiB DMA region at `0x32000000..0x32003FFF` (with `dma_paddr`
+--  at `+0x3F00` and `io_base` at `+0x3F08`), and the 12 KiB shared `sring` VMO
+--  at `0x33000000..0x33002FFF` shared exclusively with `vfsd.elf`.
+--
+--  Speaks the exact same Signet block + `sring` protocol as `blkd.elf` on
+--  `aarch64`, so unmodified `vfsd.elf` (`gefs` CoW B-tree) runs identically!
+import signet/lib/sel4
+import signet/lib/ipc
+import signet/lib/sring
+
+blk_dma_vaddr: u64 = 0x32000000
+sring_vaddr: u64 = 0x33000000
+sring_data_vaddr: u64 = 0x33001000
+sring_data_limit: u64 = 8192
+
+-- VirtIO-PCI legacy I/O BAR0 register offsets
+vpci_reg_dev_feat: u64 = 0x00
+vpci_reg_gst_feat: u64 = 0x04
+vpci_reg_q_addr: u64 = 0x08
+vpci_reg_q_size: u64 = 0x0C
+vpci_reg_q_sel: u64 = 0x0E
+vpci_reg_q_notify: u64 = 0x10
+vpci_reg_status: u64 = 0x12
+vpci_reg_isr: u64 = 0x13
+
+virtio_blk_f_flush: u32 = 0x200
+virtio_max_batch: u64 = 4
+virtio_poll_limit: u64 = 10000000
+blk_sector_size: u64 = 512
+
+-- 16 KiB contiguous DMA page offsets (`0x32000000..0x32003FFF`)
+dma_off_req: u64 = 0x3000    -- 4 x 16 B request headers
+dma_off_status: u64 = 0x3040 -- 4 x 1 B status bytes
+dma_off_meta: u64 = 0x3100   -- 4 x 24 B batch SQE metadata
+dma_off_data: u64 = 0x3400   -- 4 x 512 B sector data buffers
+dma_off_paddr: u64 = 0x3F00  -- physical address of page 0
+dma_off_iobase: u64 = 0x3F08 -- VirtIO-PCI BAR0 I/O port base
+dma_off_qsize: u64 = 0x3F10  -- hardware-reported queue size (cached)
+dma_off_avail: u64 = 0x3F18  -- computed avail ring offset
+dma_off_used: u64 = 0x3F20   -- computed used ring offset (4 KiB aligned)
+dma_off_next_desc: u64 = 0x3F28
+dma_off_flush_ok: u64 = 0x3F30
+
+cap_ep: u64 = 1
+cap_irq: u64 = 2
+cap_irq_ntfn: u64 = 3
+cap_self_cnode: u64 = 4
+cap_reply_slot: u64 = 5
+cap_ioport: u64 = 6
+cnode_depth: u64 = 4
+
+blk_badge_sring: u64 = 0x10
+virtio_blk_t_flush: u64 = 4
+stat_kind_device: u64 = 3
+
+virtio_pci_init: (ipc_buf: u64, io_base: u64, dma_paddr: u64) -> (ok: bool) =
+    -- Reset -> ACK -> DRIVER
+    _ = sel4.x86_ioport_out8(ipc_buf, cap_ioport, io_base + vpci_reg_status, u8(0))
+    _ = sel4.x86_ioport_out8(ipc_buf, cap_ioport, io_base + vpci_reg_status, u8(1))
+    _ = sel4.x86_ioport_out8(ipc_buf, cap_ioport, io_base + vpci_reg_status, u8(3))
+
+    dev_feat := sel4.x86_ioport_in32(ipc_buf, cap_ioport, io_base + vpci_reg_dev_feat)
+    if (dev_feat & virtio_blk_f_flush) <> u32(0) then
+        sel4.write_u64(blk_dma_vaddr + dma_off_flush_ok, 1)
+    else
+        sel4.write_u64(blk_dma_vaddr + dma_off_flush_ok, 0)
+    end if
+    _ = sel4.x86_ioport_out32(ipc_buf, cap_ioport, io_base + vpci_reg_gst_feat, dev_feat & virtio_blk_f_flush)
+
+    -- Select queue 0 and query hardware queue size
+    _ = sel4.x86_ioport_out16(ipc_buf, cap_ioport, io_base + vpci_reg_q_sel, u16(0))
+    qsize := u64(sel4.x86_ioport_in16(ipc_buf, cap_ioport, io_base + vpci_reg_q_size))
+    if qsize < 16 or qsize > 256 then
+        ok = false
+        return
+    end if
+
+    avail_off := qsize * 16
+    used_off := (avail_off + 6 + (qsize * 2) + 4095) & 0xFFFFFFFFFFFFF000
+    sel4.write_u64(blk_dma_vaddr + dma_off_qsize, qsize)
+    sel4.write_u64(blk_dma_vaddr + dma_off_avail, avail_off)
+    sel4.write_u64(blk_dma_vaddr + dma_off_used, used_off)
+    sel4.write_u64(blk_dma_vaddr + dma_off_next_desc, 0)
+
+    -- Zero descriptor, avail, and used ring pages (first 12 KiB)
+    mut z: u64 = 0
+    while z < 0x3000 do
+        sel4.write_u64(blk_dma_vaddr + z, 0)
+        z = z + 8
+    end while
+    sel4.dsb_sy()
+
+    -- Program legacy queue PFN (4 KiB page frame number) and set DRIVER_OK
+    _ = sel4.x86_ioport_out32(ipc_buf, cap_ioport, io_base + vpci_reg_q_addr, u32(dma_paddr >> 12))
+    _ = sel4.x86_ioport_out8(ipc_buf, cap_ioport, io_base + vpci_reg_status, u8(7))
+    ok = true
+end virtio_pci_init
+
+virtio_pci_submit_batch: (ipc_buf: u64, io_base: u64, count: u64) -> (ok: bool) =
+    qsize := sel4.read_u64(blk_dma_vaddr + dma_off_qsize)
+    avail_off := sel4.read_u64(blk_dma_vaddr + dma_off_avail)
+    used_off := sel4.read_u64(blk_dma_vaddr + dma_off_used)
+    qmask := qsize - 1
+
+    prev_used := sel4.read_u16(blk_dma_vaddr + used_off + 2)
+    avail_idx := sel4.read_u16(blk_dma_vaddr + avail_off + 2)
+    mut i: u64 = 0
+    while i < count do
+        head_desc := i * 3
+        sel4.write_u16(blk_dma_vaddr + avail_off + 4 + (((avail_idx + i) & qmask) * 2), head_desc)
+        i = i + 1
+    end while
+    sel4.dsb_sy()
+    sel4.write_u16(blk_dma_vaddr + avail_off + 2, (avail_idx + count) & 0xFFFF)
+    sel4.dsb_sy()
+    _ = sel4.x86_ioport_out16(ipc_buf, cap_ioport, io_base + vpci_reg_q_notify, u16(0))
+
+    -- Wait for completion: IRQ-driven if `cap_irq_ntfn` is bound, else bounded poll
+    mut spins: u64 = 0
+    mut done := false
+    while not done and spins < virtio_poll_limit do
+        cur_used := sel4.read_u16(blk_dma_vaddr + used_off + 2)
+        if (((cur_used + 0x10000) - prev_used) & 0xFFFF) >= count then
+            done = true
+        else
+            sel4.syscall_raw(sel4.sys_recv, cap_irq_ntfn, 0, 0, 0, 0, 0, ipc_buf + sel4.ipc_scratch_offset)
+            _ = sel4.x86_ioport_in8(ipc_buf, cap_ioport, io_base + vpci_reg_isr)
+            _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
+            spins = spins + 1
+        end if
+    end while
+    _ = sel4.x86_ioport_in8(ipc_buf, cap_ioport, io_base + vpci_reg_isr)
+    _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
+    sel4.dsb_sy()
+    cur_fin := sel4.read_u16(blk_dma_vaddr + used_off + 2)
+    ok = (((cur_fin + 0x10000) - prev_used) & 0xFFFF) >= count
+end virtio_pci_submit_batch
+
+virtio_pci_prep_slot: (dma_paddr: u64, slot: u64, sector: u64, is_write: bool) -> none =
+    d0 := blk_dma_vaddr + ((slot * 3) * 16)
+    d1 := blk_dma_vaddr + (((slot * 3) + 1) * 16)
+    d2 := blk_dma_vaddr + (((slot * 3) + 2) * 16)
+    req_off := dma_off_req + (slot * 16)
+    st_off := dma_off_status + slot
+    data_off := dma_off_data + (slot * blk_sector_size)
+
+    mut req_type: u64 = 0
+    if is_write then
+        req_type = 1
+    end if
+    sel4.write_u32(blk_dma_vaddr + req_off + 0, req_type)
+    sel4.write_u32(blk_dma_vaddr + req_off + 4, 0)
+    sel4.write_u64(blk_dma_vaddr + req_off + 8, sector)
+    sel4.write_u8(blk_dma_vaddr + st_off, u8(0xFF))
+
+    sel4.write_u64(d0 + 0, dma_paddr + req_off)
+    sel4.write_u32(d0 + 8, 16)
+    sel4.write_u16(d0 + 12, 1)
+    sel4.write_u16(d0 + 14, (slot * 3) + 1)
+
+    sel4.write_u64(d1 + 0, dma_paddr + data_off)
+    sel4.write_u32(d1 + 8, blk_sector_size)
+    mut d1_flags: u64 = 3
+    if is_write then
+        d1_flags = 1
+    end if
+    sel4.write_u16(d1 + 12, d1_flags)
+    sel4.write_u16(d1 + 14, (slot * 3) + 2)
+
+    sel4.write_u64(d2 + 0, dma_paddr + st_off)
+    sel4.write_u32(d2 + 8, 1)
+    sel4.write_u16(d2 + 12, 2)
+    sel4.write_u16(d2 + 14, 0)
+end virtio_pci_prep_slot
+
+virtio_pci_prep_flush: (dma_paddr: u64, slot: u64) -> none =
+    d0 := blk_dma_vaddr + ((slot * 3) * 16)
+    d1 := blk_dma_vaddr + (((slot * 3) + 1) * 16)
+    req_off := dma_off_req + (slot * 16)
+    st_off := dma_off_status + slot
+
+    sel4.write_u32(blk_dma_vaddr + req_off + 0, virtio_blk_t_flush)
+    sel4.write_u32(blk_dma_vaddr + req_off + 4, 0)
+    sel4.write_u64(blk_dma_vaddr + req_off + 8, 0)
+    sel4.write_u8(blk_dma_vaddr + st_off, u8(0xFF))
+
+    sel4.write_u64(d0 + 0, dma_paddr + req_off)
+    sel4.write_u32(d0 + 8, 16)
+    sel4.write_u16(d0 + 12, 1)
+    sel4.write_u16(d0 + 14, (slot * 3) + 1)
+
+    sel4.write_u64(d1 + 0, dma_paddr + st_off)
+    sel4.write_u32(d1 + 8, 1)
+    sel4.write_u16(d1 + 12, 2)
+    sel4.write_u16(d1 + 14, 0)
+end virtio_pci_prep_flush
+
+virtio_pci_io: (ipc_buf: u64, io_base: u64, dma_paddr: u64, sector: u64, is_write: bool, buf_addr: u64) -> (ok: bool) =
+    if is_write then
+        mut i: u64 = 0
+        while i < blk_sector_size do
+            sel4.write_u8(blk_dma_vaddr + dma_off_data + i, sel4.read_u8(buf_addr + i))
+            i = i + 1
+        end while
+    end if
+    virtio_pci_prep_slot(dma_paddr, 0, sector, is_write)
+    if not virtio_pci_submit_batch(ipc_buf, io_base, 1) then
+        ok = false
+        return
+    end if
+    ok = sel4.read_u8(blk_dma_vaddr + dma_off_status) == u8(0)
+    if ok and not is_write then
+        mut i: u64 = 0
+        while i < blk_sector_size do
+            sel4.write_u8(buf_addr + i, sel4.read_u8(blk_dma_vaddr + dma_off_data + i))
+            i = i + 1
+        end while
+    end if
+end virtio_pci_io
+
+drain_sring: (ipc_buf: u64, io_base: u64, dma_paddr: u64, do_flush: bool) -> (ok: bool, processed: u64) =
+    ok = true
+    processed = 0
+    while sring.sq_has_work(sring_vaddr) do
+        mut bcnt: u64 = 0
+        while bcnt < virtio_max_batch and sring.sq_has_work(sring_vaddr) do
+            sqe := sring.sq_peek(sring_vaddr)
+            sq_op := sel4.read_u32(sqe + 0)
+            sector := sel4.read_u64(sqe + 8)
+            buf_off := sel4.read_u32(sqe + 16)
+            slen := sel4.read_u32(sqe + 20)
+            user_data := sel4.read_u64(sqe + 24)
+            sring.sq_consume(sring_vaddr)
+
+            if slen <= blk_sector_size and (buf_off + blk_sector_size) <= sring_data_limit and (sq_op == ipc.op_read or sq_op == ipc.op_write) then
+                is_write := sq_op == ipc.op_write
+                if is_write then
+                    dst := blk_dma_vaddr + dma_off_data + (bcnt * blk_sector_size)
+                    src := sring_data_vaddr + buf_off
+                    mut j: u64 = 0
+                    while j < blk_sector_size do
+                        sel4.write_u8(dst + j, sel4.read_u8(src + j))
+                        j = j + 1
+                    end while
+                end if
+                virtio_pci_prep_slot(dma_paddr, bcnt, sector, is_write)
+                meta := blk_dma_vaddr + dma_off_meta + (bcnt * 24)
+                sel4.write_u64(meta + 0, sq_op)
+                sel4.write_u64(meta + 8, buf_off)
+                sel4.write_u64(meta + 16, user_data)
+                bcnt = bcnt + 1
+            else
+                _ = sring.cq_push(sring_vaddr, ipc.status_invalid_op, 0, user_data)
+                processed = processed + 1
+            end if
+        end while
+
+        if bcnt > 0 then
+            batch_ok := virtio_pci_submit_batch(ipc_buf, io_base, bcnt)
+            mut k: u64 = 0
+            while k < bcnt do
+                meta := blk_dma_vaddr + dma_off_meta + (k * 24)
+                sq_op := sel4.read_u64(meta + 0)
+                buf_off := sel4.read_u64(meta + 8)
+                user_data := sel4.read_u64(meta + 16)
+                slot_ok := batch_ok and sel4.read_u8(blk_dma_vaddr + dma_off_status + k) == u8(0)
+                mut st_code: u64 = ipc.status_io_err
+                mut res_len: u64 = 0
+                if slot_ok then
+                    st_code = ipc.status_ok
+                    if sq_op == ipc.op_read then
+                        src := blk_dma_vaddr + dma_off_data + (k * blk_sector_size)
+                        dst := sring_data_vaddr + buf_off
+                        mut j: u64 = 0
+                        while j < blk_sector_size do
+                            sel4.write_u8(dst + j, sel4.read_u8(src + j))
+                            j = j + 1
+                        end while
+                        res_len = blk_sector_size
+                    end if
+                    if sq_op == ipc.op_write then
+                        res_len = blk_sector_size
+                    end if
+                end if
+                _ = sring.cq_push(sring_vaddr, st_code, res_len, user_data)
+                processed = processed + 1
+                k = k + 1
+            end while
+        end if
+    end while
+
+    if do_flush and sel4.read_u64(blk_dma_vaddr + dma_off_flush_ok) <> 0 then
+        virtio_pci_prep_flush(dma_paddr, 0)
+        f_ok := virtio_pci_submit_batch(ipc_buf, io_base, 1)
+        if not f_ok or sel4.read_u8(blk_dma_vaddr + dma_off_status) <> u8(0) then
+            ok = false
+        end if
+    end if
+end drain_sring
+
+link(symbol: "app_main")
+public app_main: (ipc_buf: u64) -> none =
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    payload := ipc_buf + ipc.payload_offset
+    dma_paddr := sel4.read_u64(blk_dma_vaddr + dma_off_paddr)
+    io_base := sel4.read_u64(blk_dma_vaddr + dma_off_iobase)
+
+    mut ready := false
+    if io_base <> 0 and dma_paddr <> 0 then
+        ready = virtio_pci_init(ipc_buf, io_base, dma_paddr)
+    end if
+    _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
+
+    while true do
+        sel4.syscall_raw(sel4.sys_recv, cap_ep, 0, 0, 0, 0, 0, scratch)
+        badge := sel4.read_u64(scratch + 0)
+        recv_bytes := ipc.recv_payload_bytes(sel4.read_u64(scratch + 8))
+        op := sel4.read_u64(scratch + 16)
+        arg1 := sel4.read_u64(scratch + 24)
+        arg2 := sel4.read_u64(scratch + 32)
+
+        -- Save caller reply cap BEFORE any IOPort or IRQ kernel Calls!
+        saved_ok := sel4.cnode_save_caller(ipc_buf, cap_self_cnode, cap_reply_slot, cnode_depth) == sel4.no_error
+
+        mut rep_st: u64 = ipc.status_invalid_op
+        mut rep_mr1: u64 = 0
+        mut rep_len: u64 = 2
+
+        if op == ipc.op_sring_kick then
+            if (badge & blk_badge_sring) == 0 then
+                rep_st = ipc.status_perm_denied
+            else
+                if ready then
+                    (ok, processed) := drain_sring(ipc_buf, io_base, dma_paddr, arg2 == 1)
+                    rep_mr1 = processed
+                    if ok then
+                        rep_st = ipc.status_ok
+                    else
+                        rep_st = ipc.status_io_err
+                    end if
+                else
+                    rep_st = ipc.status_io_err
+                end if
+            end if
+        end if
+
+        if op == ipc.op_read then
+            if ready then
+                if virtio_pci_io(ipc_buf, io_base, dma_paddr, arg1, false, payload) then
+                    mut n: u64 = arg2
+                    if n > blk_sector_size then
+                        n = blk_sector_size
+                    end if
+                    rep_st = ipc.status_ok
+                    rep_mr1 = n
+                    rep_len = ipc.inline_msg_len(n)
+                else
+                    rep_st = ipc.status_io_err
+                end if
+            else
+                rep_st = ipc.status_io_err
+            end if
+        end if
+
+        if op == ipc.op_write then
+            if ready then
+                mut n: u64 = arg2
+                if n > recv_bytes then
+                    n = recv_bytes
+                end if
+                if n > blk_sector_size then
+                    n = blk_sector_size
+                end if
+                mut pad: u64 = n
+                while pad < blk_sector_size do
+                    sel4.write_u8(payload + pad, u8(0))
+                    pad = pad + 1
+                end while
+                if virtio_pci_io(ipc_buf, io_base, dma_paddr, arg1, true, payload) then
+                    rep_st = ipc.status_ok
+                    rep_mr1 = n
+                else
+                    rep_st = ipc.status_io_err
+                end if
+            else
+                rep_st = ipc.status_io_err
+            end if
+        end if
+
+        if op == ipc.op_stat then
+            rep_st = ipc.status_ok
+            rep_mr1 = stat_kind_device
+        end if
+
+        if saved_ok then
+            rtag := sel4.msg_info_new(0, 0, 0, rep_len)
+            sel4.syscall_raw(sel4.sys_send, cap_reply_slot, rtag, rep_st, rep_mr1, 0, 0, scratch)
+        end if
+    end while
+end app_main
+
+public main: () -> (code: i32) =
+    code = 0
+end main

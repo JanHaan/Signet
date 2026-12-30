@@ -43,15 +43,6 @@ pl011_putc: (ch: u8) -> none =
     sel4.mmio_write_u32(pl011_vaddr + pl011_reg_dr, u32(ch))
 end pl011_putc
 
-link(symbol: "_start")
-public extern(naked) user_start: () -> none =
-    assembler.block("""
-        bl app_main
-    1:
-        b 1b
-    """)
-end user_start
-
 link(symbol: "app_main")
 public app_main: (ipc_buf: u64) -> none =
     scratch := ipc_buf + sel4.ipc_scratch_offset

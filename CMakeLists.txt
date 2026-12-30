@@ -22,16 +22,6 @@ if(SIGNET_ARCH STREQUAL "x86_64")
     set(SIGNET_OBJCOPY "x86_64-unknown-linux-gnu-objcopy")
     set(SIGNET_OBJCOPY_FMT "elf64-x86-64")
     set(SIGNET_OBJCOPY_ARCH "i386:x86-64")
-    set(SIGNET_CRT0 "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/crt0_x86_64.S")
-    set(SIGNET_ROOT_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/root/main_x86_64.ldn")
-
-    # Stage arch-specific `signet/lib` root pointing `sel4` to `lib/sel4_x86_64`
-    set(SIGNET_LIB_ROOT "${CMAKE_CURRENT_BINARY_DIR}/lib_root")
-    file(MAKE_DIRECTORY "${SIGNET_LIB_ROOT}")
-    execute_process(COMMAND ln -sfn "${CMAKE_CURRENT_SOURCE_DIR}/lib/sel4_x86_64" "${SIGNET_LIB_ROOT}/sel4")
-    execute_process(COMMAND ln -sfn "${CMAKE_CURRENT_SOURCE_DIR}/lib/ipc" "${SIGNET_LIB_ROOT}/ipc")
-    execute_process(COMMAND ln -sfn "${CMAKE_CURRENT_SOURCE_DIR}/lib/tar" "${SIGNET_LIB_ROOT}/tar")
-    execute_process(COMMAND ln -sfn "${CMAKE_CURRENT_SOURCE_DIR}/lib/sring" "${SIGNET_LIB_ROOT}/sring")
 else()
     set(KernelArch arm CACHE STRING "" FORCE)
     set(KernelSel4Arch aarch64 CACHE STRING "" FORCE)
@@ -42,10 +32,17 @@ else()
     set(SIGNET_OBJCOPY "objcopy")
     set(SIGNET_OBJCOPY_FMT "elf64-littleaarch64")
     set(SIGNET_OBJCOPY_ARCH "aarch64")
-    set(SIGNET_CRT0 "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/crt0_aarch64.S")
-    set(SIGNET_ROOT_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/root/main.ldn")
-    set(SIGNET_LIB_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/lib")
 endif()
+
+# Stage arch-specific `signet/lib` root mapping `sel4` and `board` to `arch/<arch>/`
+set(SIGNET_LIB_ROOT "${CMAKE_CURRENT_BINARY_DIR}/lib_root")
+file(MAKE_DIRECTORY "${SIGNET_LIB_ROOT}")
+execute_process(COMMAND ln -sfn "${CMAKE_CURRENT_SOURCE_DIR}/arch/${SIGNET_ARCH}/sel4" "${SIGNET_LIB_ROOT}/sel4")
+execute_process(COMMAND ln -sfn "${CMAKE_CURRENT_SOURCE_DIR}/arch/${SIGNET_ARCH}/board" "${SIGNET_LIB_ROOT}/board")
+execute_process(COMMAND ln -sfn "${CMAKE_CURRENT_SOURCE_DIR}/lib/ipc" "${SIGNET_LIB_ROOT}/ipc")
+execute_process(COMMAND ln -sfn "${CMAKE_CURRENT_SOURCE_DIR}/lib/tar" "${SIGNET_LIB_ROOT}/tar")
+execute_process(COMMAND ln -sfn "${CMAKE_CURRENT_SOURCE_DIR}/lib/sring" "${SIGNET_LIB_ROOT}/sring")
+execute_process(COMMAND ln -sfn "${CMAKE_CURRENT_SOURCE_DIR}/lib/rootcore" "${SIGNET_LIB_ROOT}/rootcore")
 
 include(application_settings)
 
@@ -56,36 +53,27 @@ if(NOT SIGNET_ARCH STREQUAL "x86_64")
     add_subdirectory("${ELF_LOADER_PATH}" elfloader-tool)
 endif()
 
-file(GLOB_RECURSE SIGNET_LIB_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/lib/*.ldn")
-
-set(CRT0_O "${CMAKE_CURRENT_BINARY_DIR}/crt0.o")
-add_custom_command(
-    OUTPUT "${CRT0_O}"
-    COMMAND ${SIGNET_CC} -c "${SIGNET_CRT0}" -o "${CRT0_O}"
-    DEPENDS "${SIGNET_CRT0}"
-    COMMENT "Assembling Signet crt0 (${SIGNET_ARCH})"
+file(GLOB_RECURSE SIGNET_LIB_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/lib/*.ldn"
+    "${CMAKE_CURRENT_SOURCE_DIR}/arch/${SIGNET_ARCH}/*.ldn"
 )
 
-set(ARCH_EXTRA_OBJS "")
-set(ROOT_EXTRA_OBJS "")
-if(SIGNET_ARCH STREQUAL "x86_64")
-    set(SYSCALL_X64_O "${CMAKE_CURRENT_BINARY_DIR}/syscall_x86_64.o")
-    add_custom_command(
-        OUTPUT "${SYSCALL_X64_O}"
-        COMMAND ${SIGNET_CC} -c "${CMAKE_CURRENT_SOURCE_DIR}/lib/sel4_x86_64/syscall_x86_64.S" -o "${SYSCALL_X64_O}"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/lib/sel4_x86_64/syscall_x86_64.S"
-        COMMENT "Assembling x86_64 seL4 syscall trampolines"
-    )
-    set(ROOT_CRT0_X64_O "${CMAKE_CURRENT_BINARY_DIR}/crt0_root_x86_64.o")
-    add_custom_command(
-        OUTPUT "${ROOT_CRT0_X64_O}"
-        COMMAND ${SIGNET_CC} -c "${CMAKE_CURRENT_SOURCE_DIR}/src/root/crt0_root_x86_64.S" -o "${ROOT_CRT0_X64_O}"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/root/crt0_root_x86_64.S"
-        COMMENT "Assembling x86_64 root task crt0"
-    )
-    set(ARCH_EXTRA_OBJS "${SYSCALL_X64_O}")
-    set(ROOT_EXTRA_OBJS "${ROOT_CRT0_X64_O}")
-endif()
+# Pure-Landin arch-specific userland `_start` trampoline (`arch/<arch>/crt0/crt0.ldn`)
+set(CRT0_SRC "${CMAKE_CURRENT_SOURCE_DIR}/arch/${SIGNET_ARCH}/crt0/crt0.ldn")
+set(CRT0_ASM "${CMAKE_CURRENT_BINARY_DIR}/crt0.s")
+set(CRT0_O "${CMAKE_CURRENT_BINARY_DIR}/crt0.o")
+add_custom_command(
+    OUTPUT "${CRT0_ASM}"
+    COMMAND refine compile --target=${SIGNET_REFINE_TARGET} --emit=asm "${CRT0_SRC}" -o "${CRT0_ASM}"
+    DEPENDS "${CRT0_SRC}"
+    COMMENT "Compiling pure-Landin crt0 (${SIGNET_ARCH})"
+)
+add_custom_command(
+    OUTPUT "${CRT0_O}"
+    COMMAND ${SIGNET_CC} -c "${CRT0_ASM}" -o "${CRT0_O}"
+    DEPENDS "${CRT0_ASM}"
+    COMMENT "Assembling crt0.o (${SIGNET_ARCH})"
+)
 
 function(add_signet_app NAME SRC_DIR)
     set(APP_ASM "${CMAKE_CURRENT_BINARY_DIR}/${NAME}.s")
@@ -117,43 +105,46 @@ function(add_signet_app NAME SRC_DIR)
         OUTPUT "${APP_ELF}"
         COMMAND ${SIGNET_CC} -nostdlib -nostartfiles -static -Wl,-e,_start -Wl,--allow-multiple-definition
                 -T "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/user.ld"
-                "${CRT0_O}" ${ARCH_EXTRA_OBJS} "${APP_ASM}" "${CAPS_O}" -o "${APP_ELF}"
-        DEPENDS "${CRT0_O}" ${ARCH_EXTRA_OBJS} "${APP_ASM}" "${CAPS_O}" "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/user.ld"
+                "${CRT0_O}" "${APP_ASM}" "${CAPS_O}" -o "${APP_ELF}"
+        DEPENDS "${CRT0_O}" "${APP_ASM}" "${CAPS_O}" "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/user.ld"
         COMMENT "Linking Signet binary ${NAME}.elf (${SIGNET_ARCH})"
     )
 endfunction()
 
+# Hardware drivers selected per platform; services & apps are 100% arch-independent
 if(SIGNET_ARCH STREQUAL "x86_64")
-    add_signet_app(uartd_x86_64 "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/uartd")
-    add_signet_app(hello "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
-    add_signet_app(edit  "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
-    add_signet_app(shell "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
-    set(INITRD_FILES uartd_x86_64.elf hello.elf edit.elf shell.elf)
-    set(INITRD_DEPS
-        "${CMAKE_CURRENT_BINARY_DIR}/uartd_x86_64.elf"
-        "${CMAKE_CURRENT_BINARY_DIR}/hello.elf"
-        "${CMAKE_CURRENT_BINARY_DIR}/edit.elf"
-        "${CMAKE_CURRENT_BINARY_DIR}/shell.elf"
+    add_signet_app(uartd "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/uart16550")
+    add_signet_app(blkd  "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/virtio_pci_blk")
+    set(PLATFORM_INITRD_FILES uartd.elf blkd.elf)
+    set(PLATFORM_INITRD_DEPS
+        "${CMAKE_CURRENT_BINARY_DIR}/uartd.elf"
+        "${CMAKE_CURRENT_BINARY_DIR}/blkd.elf"
     )
 else()
-    add_signet_app(uartd  "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/uartd")
-    add_signet_app(blkd   "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/blkd")
-    add_signet_app(ninepd "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/ninepd")
-    add_signet_app(vfsd   "${CMAKE_CURRENT_SOURCE_DIR}/src/services/vfsd")
-    add_signet_app(hello  "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
-    add_signet_app(edit   "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
-    add_signet_app(shell  "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
-    set(INITRD_FILES uartd.elf blkd.elf ninepd.elf vfsd.elf hello.elf edit.elf shell.elf)
-    set(INITRD_DEPS
+    add_signet_app(uartd  "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/pl011")
+    add_signet_app(blkd   "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/virtio_mmio_blk")
+    add_signet_app(ninepd "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/virtio_mmio_9p")
+    set(PLATFORM_INITRD_FILES uartd.elf blkd.elf ninepd.elf)
+    set(PLATFORM_INITRD_DEPS
         "${CMAKE_CURRENT_BINARY_DIR}/uartd.elf"
         "${CMAKE_CURRENT_BINARY_DIR}/blkd.elf"
         "${CMAKE_CURRENT_BINARY_DIR}/ninepd.elf"
-        "${CMAKE_CURRENT_BINARY_DIR}/vfsd.elf"
-        "${CMAKE_CURRENT_BINARY_DIR}/hello.elf"
-        "${CMAKE_CURRENT_BINARY_DIR}/edit.elf"
-        "${CMAKE_CURRENT_BINARY_DIR}/shell.elf"
     )
 endif()
+
+add_signet_app(vfsd  "${CMAKE_CURRENT_SOURCE_DIR}/src/services/vfsd")
+add_signet_app(hello "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
+add_signet_app(edit  "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
+add_signet_app(shell "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
+
+set(INITRD_FILES ${PLATFORM_INITRD_FILES} vfsd.elf hello.elf edit.elf shell.elf)
+set(INITRD_DEPS
+    ${PLATFORM_INITRD_DEPS}
+    "${CMAKE_CURRENT_BINARY_DIR}/vfsd.elf"
+    "${CMAKE_CURRENT_BINARY_DIR}/hello.elf"
+    "${CMAKE_CURRENT_BINARY_DIR}/edit.elf"
+    "${CMAKE_CURRENT_BINARY_DIR}/shell.elf"
+)
 
 set(INITRD_TAR "${CMAKE_CURRENT_BINARY_DIR}/initrd.tar")
 set(INITRD_OBJ "${CMAKE_CURRENT_BINARY_DIR}/initrd_tar.o")
@@ -177,16 +168,14 @@ set(ROOT_ASM "${CMAKE_CURRENT_BINARY_DIR}/root.s")
 add_custom_command(
     OUTPUT "${ROOT_ASM}"
     COMMAND refine compile --target=${SIGNET_REFINE_TARGET} --root=signet/lib=${SIGNET_LIB_ROOT}
-            --emit=asm "${SIGNET_ROOT_SRC}" -o "${ROOT_ASM}"
-    DEPENDS "${SIGNET_ROOT_SRC}" ${SIGNET_LIB_SOURCES}
+            --emit=asm "${CMAKE_CURRENT_SOURCE_DIR}/src/root/main.ldn" -o "${ROOT_ASM}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/root/main.ldn" ${SIGNET_LIB_SOURCES}
     COMMENT "Compiling Signet root task (${SIGNET_ARCH})"
 )
 
 add_executable(landin_root
     "${ROOT_ASM}"
     "${INITRD_OBJ}"
-    ${ARCH_EXTRA_OBJS}
-    ${ROOT_EXTRA_OBJS}
 )
 set_target_properties(landin_root PROPERTIES
     LINKER_LANGUAGE C

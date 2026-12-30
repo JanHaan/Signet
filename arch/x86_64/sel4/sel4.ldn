@@ -41,10 +41,15 @@ public inv_x86_pd_map: u64 = 35
 public inv_x86_pt_map: u64 = 37
 public inv_x86_page_map: u64 = 41
 public inv_x86_page_unmap: u64 = 42
+public inv_x86_page_get_address: u64 = 44
 public inv_x86_asid_pool_assign: u64 = 46
 public inv_x86_ioport_control_issue: u64 = 47
 public inv_x86_ioport_in8: u64 = 48
+public inv_x86_ioport_in16: u64 = 49
+public inv_x86_ioport_in32: u64 = 50
 public inv_x86_ioport_out8: u64 = 51
+public inv_x86_ioport_out16: u64 = 52
+public inv_x86_ioport_out32: u64 = 53
 public inv_x86_irq_get_ioapic: u64 = 54
 
 -- ============================================================================
@@ -58,7 +63,9 @@ public obj_notification: u64 = 3
 public obj_cnode: u64 = 4
 public obj_x86_pdpt: u64 = 5
 public obj_x64_pml4: u64 = 6
+public obj_vspace: u64 = 6
 public obj_x86_4k: u64 = 8
+public obj_small_page: u64 = 8
 public obj_x86_pt: u64 = 10
 public obj_x86_pd: u64 = 11
 
@@ -78,6 +85,7 @@ public cap_init_cnode: u64 = 2
 public cap_init_vspace: u64 = 3
 public cap_irq_control: u64 = 4
 public cap_asid_pool: u64 = 6
+public cap_init_asid_pool: u64 = 6
 public cap_ioport_control: u64 = 7
 
 public cspace_depth_root: u64 = 64
@@ -106,6 +114,52 @@ ascii_hex_alpha_base: u8 = 87
 -- ============================================================================
 -- Low-Level Memory, Barriers & Debug Console Primitives (`x86_64`)
 -- ============================================================================
+
+link(symbol: "_sel4_x64_debug_put_char")
+public extern(naked) x64_debug_put_char_impl: () -> none =
+    assembler.block("""
+        pushq %rbx
+        movq $-9, %rdx
+        movq %rsp, %rbx
+        syscall
+        movq %rbx, %rsp
+        popq %rbx
+        ret
+    """)
+end x64_debug_put_char_impl
+
+link(symbol: "_sel4_x64_syscall_raw")
+public extern(naked) x64_syscall_raw_impl: () -> none =
+    assembler.block("""
+        pushq %rbx
+        pushq %r12
+        pushq %r15
+
+        movq %rdi, %rax
+        movq %rsi, %rdi
+        movq %rdx, %rsi
+        movq %rax, %rdx
+        movq %rcx, %r10
+        movq 32(%rsp), %r15
+        movq 40(%rsp), %r12
+
+        movq %rsp, %rbx
+        syscall
+        movq %rbx, %rsp
+
+        movq %rdi,  0(%r12)
+        movq %rsi,  8(%r12)
+        movq %r10, 16(%r12)
+        movq %r8,  24(%r12)
+        movq %r9,  32(%r12)
+        movq %r15, 40(%r12)
+
+        popq %r15
+        popq %r12
+        popq %rbx
+        ret
+    """)
+end x64_syscall_raw_impl
 
 extern(c) link(symbol: "_sel4_x64_debug_put_char")
 x64_debug_put_char_raw: (ch: u64) -> none
@@ -207,9 +261,8 @@ end mmio_write_u32
 public mul_wrap: (a: u64, b: u64) -> (res: u64) =
     res = assembler.block(
         "imulq {y}, {x}",
-        in x: u64 at rax = a,
-        in y: u64 at general = b,
-        out r: u64 at rax
+        inout x: u64 at rax = a,
+        in y: u64 at general = b
     )
 end mul_wrap
 
@@ -347,13 +400,13 @@ public cnode_save_caller: (ipc_buf: u64, root: u64, idx: u64, depth: u64) -> (er
     err = msg_info_label(read_u64(scratch + 8))
 end cnode_save_caller
 
-public tcb_configure: (ipc_buf: u64, tcb: u64, fault_ep: u64, cspace_root: u64, cspace_data: u64, vspace_root: u64, vspace_data: u64, buf_addr: u64, buf_frame: u64) -> (err: u64) =
+public tcb_configure: (ipc_buf: u64, tcb: u64, fault_ep: u64, cspace_root: u64, cspace_data: u64, vspace_root: u64, buf_addr: u64, buf_frame: u64) -> (err: u64) =
     set_cap(ipc_buf, 0, cspace_root)
     set_cap(ipc_buf, 1, vspace_root)
     set_cap(ipc_buf, 2, buf_frame)
     tag := msg_info_new(inv_tcb_configure, 0, 3, 4)
     scratch := ipc_buf + ipc_scratch_offset
-    syscall_raw(sys_call, tcb, tag, fault_ep, cspace_data, vspace_data, buf_addr, scratch)
+    syscall_raw(sys_call, tcb, tag, fault_ep, cspace_data, 0, buf_addr, scratch)
     err = msg_info_label(read_u64(scratch + 8))
 end tcb_configure
 
@@ -470,3 +523,112 @@ public x86_ioport_out8: (ipc_buf: u64, ioport_cap: u64, port: u64, data: u8) -> 
     syscall_raw(sys_call, ioport_cap, tag, port & 0xFFFF, u64(data), 0, 0, scratch)
     err = msg_info_label(read_u64(scratch + 8))
 end x86_ioport_out8
+
+public x86_ioport_in16: (ipc_buf: u64, ioport_cap: u64, port: u64) -> (val: u16) =
+    tag := msg_info_new(inv_x86_ioport_in16, 0, 0, 1)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, ioport_cap, tag, port & 0xFFFF, 0, 0, 0, scratch)
+    val = u16(read_u64(scratch + 16) & 0xFFFF)
+end x86_ioport_in16
+
+public x86_ioport_out16: (ipc_buf: u64, ioport_cap: u64, port: u64, data: u16) -> (err: u64) =
+    tag := msg_info_new(inv_x86_ioport_out16, 0, 0, 2)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, ioport_cap, tag, port & 0xFFFF, u64(data), 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end x86_ioport_out16
+
+public x86_ioport_in32: (ipc_buf: u64, ioport_cap: u64, port: u64) -> (val: u32) =
+    tag := msg_info_new(inv_x86_ioport_in32, 0, 0, 1)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, ioport_cap, tag, port & 0xFFFF, 0, 0, 0, scratch)
+    val = u32(read_u64(scratch + 16) & 0xFFFFFFFF)
+end x86_ioport_in32
+
+public x86_ioport_out32: (ipc_buf: u64, ioport_cap: u64, port: u64, data: u32) -> (err: u64) =
+    tag := msg_info_new(inv_x86_ioport_out32, 0, 0, 2)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, ioport_cap, tag, port & 0xFFFF, u64(data), 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end x86_ioport_out32
+
+public x86_page_get_address: (ipc_buf: u64, frame: u64) -> (paddr: u64) =
+    tag := msg_info_new(inv_x86_page_get_address, 0, 0, 0)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, frame, tag, 0, 0, 0, 0, scratch)
+    paddr = read_u64(scratch + 16)
+end x86_page_get_address
+
+public x86_irq_get_ioapic: (ipc_buf: u64, root: u64, idx: u64, depth: u64, ioapic: u64, pin: u64, level: u64, polarity: u64, irq: u64) -> (err: u64) =
+    set_cap(ipc_buf, 0, root)
+    set_mr(ipc_buf, 4, level)
+    set_mr(ipc_buf, 5, polarity)
+    set_mr(ipc_buf, 6, irq)
+    tag := msg_info_new(inv_x86_irq_get_ioapic, 0, 1, 7)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, cap_irq_control, tag, idx, depth & 0xFF, ioapic, pin, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end x86_irq_get_ioapic
+
+public irq_handler_set_notification: (ipc_buf: u64, irq_handler: u64, ntfn: u64) -> (err: u64) =
+    set_cap(ipc_buf, 0, ntfn)
+    tag := msg_info_new(inv_irq_handler_set_notification, 0, 1, 0)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, irq_handler, tag, 0, 0, 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end irq_handler_set_notification
+
+public irq_handler_ack: (ipc_buf: u64, irq_handler: u64) -> (err: u64) =
+    tag := msg_info_new(inv_irq_handler_ack, 0, 0, 0)
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, irq_handler, tag, 0, 0, 0, 0, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+end irq_handler_ack
+
+-- ============================================================================
+-- Arch-Independent Paging Wrappers (shared by `lib/rootcore`)
+-- ============================================================================
+
+public asid_pool_assign: (ipc_buf: u64, asid_pool: u64, vspace: u64) -> (err: u64) =
+    err = x86_asid_pool_assign(ipc_buf, asid_pool, vspace)
+end asid_pool_assign
+
+public page_map: (ipc_buf: u64, frame: u64, vspace: u64, vaddr: u64, rights: u64, attr: u64) -> (err: u64) =
+    err = x86_page_map(ipc_buf, frame, vspace, vaddr, rights, attr)
+end page_map
+
+public page_unmap: (ipc_buf: u64, frame: u64) -> (err: u64) =
+    err = x86_page_unmap(ipc_buf, frame)
+end page_unmap
+
+public page_unify_instruction: (ipc_buf: u64, frame: u64, start_offset: u64, end_offset: u64) -> (err: u64) =
+    _ = ipc_buf
+    _ = frame
+    _ = start_offset
+    _ = end_offset
+    err = no_error
+end page_unify_instruction
+
+public pt_obj_type_for_bits: (bits_left: u64) -> (obj_type: u64) =
+    if bits_left == 39 then
+        obj_type = obj_x86_pdpt
+    else
+        if bits_left == 30 then
+            obj_type = obj_x86_pd
+        else
+            obj_type = obj_x86_pt
+        end if
+    end if
+end pt_obj_type_for_bits
+
+public pt_map_for_bits: (ipc_buf: u64, bits_left: u64, pt: u64, vspace: u64, vaddr: u64) -> (err: u64) =
+    if bits_left == 39 then
+        err = x86_pdpt_map(ipc_buf, pt, vspace, vaddr, vm_attr_default)
+    else
+        if bits_left == 30 then
+            err = x86_pd_map(ipc_buf, pt, vspace, vaddr, vm_attr_default)
+        else
+            err = x86_pt_map(ipc_buf, pt, vspace, vaddr, vm_attr_default)
+        end if
+    end if
+end pt_map_for_bits

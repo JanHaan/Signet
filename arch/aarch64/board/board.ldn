@@ -1,0 +1,244 @@
+--  Signet Board Support (`aarch64` / `qemu-arm-virt`):
+--  Pure-Landin `_sel4_start`, initrd accessors, PL011 IRQ-33 `uartd.elf`,
+--  VirtIO-MMIO `blkd.elf` + `ninepd.elf` + DMA + `sring` bootstrap.
+import signet/lib/sel4
+import signet/lib/ipc
+import signet/lib/tar
+import signet/lib/rootcore
+
+pl011_paddr: u64 = 0x09000000
+pl011_vaddr: u64 = 0x30000000
+pl011_irq: u64 = 33
+pl011_irq_badge: u64 = 0x100
+
+virtio_paddr: u64 = 0x0A000000
+virtio_vaddr: u64 = 0x31000000
+virtio_pages: u64 = 4
+virtio_irq_base: u64 = 48
+blk_irq_badge: u64 = 0x200
+ninep_irq_badge: u64 = 0x400
+dma_vaddr: u64 = 0x32000000
+dma_off_paddr: u64 = 0xF00
+
+link(symbol: "_sel4_start")
+public extern(naked) start_entry: () -> none =
+    assembler.block("""
+        mov x19, x0
+        adrp x1, _stack_top
+        add x1, x1, :lo12:_stack_top
+        mov sp, x1
+        adrp x2, __bss_start
+        add x2, x2, :lo12:__bss_start
+        adrp x3, __bss_end
+        add x3, x3, :lo12:__bss_end
+    1:
+        cmp x2, x3
+        b.hs 2f
+        str xzr, [x2], #8
+        b 1b
+    2:
+        mov x0, x19
+        bl landin_root_main
+    3:
+        b 3b
+    """)
+end start_entry
+
+public get_initrd_start: () -> (fn_addr: u64) =
+    fn_addr = assembler.block("adrp {r}, _binary_initrd_tar_start\nadd {r}, {r}, :lo12:_binary_initrd_tar_start", out r: u64 at general)
+end get_initrd_start
+
+public get_initrd_end: () -> (fn_addr: u64) =
+    fn_addr = assembler.block("adrp {r}, _binary_initrd_tar_end\nadd {r}, {r}, :lo12:_binary_initrd_tar_end", out r: u64 at general)
+end get_initrd_end
+
+retype_device_frames: (st: u64, bi: u64, target_paddr: u64, num_pages: u64, out_caps_addr: u64) -> (ok: bool) =
+    ipc_buf := sel4.read_u64(st + rootcore.st_ipc_buf)
+    ut_start := sel4.read_u64(bi + rootcore.bi_off_untyped_start)
+    ut_end := sel4.read_u64(bi + rootcore.bi_off_untyped_end)
+    ut_count := ut_end - ut_start
+    ut_list := bi + rootcore.bi_off_untyped_list
+    ok = false
+    mut i: u64 = 0
+    while i < ut_count do
+        desc := ut_list + (i * rootcore.bi_untyped_desc_size)
+        paddr := sel4.read_u64(desc)
+        size := u64(1) << u64(sel4.read_u8(desc + 8))
+        if sel4.read_u8(desc + 9) <> 0 and target_paddr >= paddr and (target_paddr + (num_pages * sel4.page_size)) <= (paddr + size) then
+            ut_cap := ut_start + i
+            mut cur := paddr
+            while cur < target_paddr do
+                skip := rootcore.alloc_slot(st)
+                rootcore.check_err("skip_dev", sel4.untyped_retype(ipc_buf, ut_cap, sel4.obj_small_page, sel4.obj_small_page_bits, sel4.cap_init_cnode, 0, 0, skip, 1))
+                cur = cur + sel4.page_size
+            end while
+            mut p: u64 = 0
+            while p < num_pages do
+                frame := rootcore.alloc_slot(st)
+                rootcore.check_err("retype_dev", sel4.untyped_retype(ipc_buf, ut_cap, sel4.obj_small_page, sel4.obj_small_page_bits, sel4.cap_init_cnode, 0, 0, frame, 1))
+                sel4.write_u64(out_caps_addr + (p * 8), frame)
+                p = p + 1
+            end while
+            ok = true
+            return
+        end if
+        i = i + 1
+    end while
+end retype_device_frames
+
+find_virtio_slot: (st: u64, caps_addr: u64, target_dev_id: u32) -> (slot: u64) =
+    ipc_buf := sel4.read_u64(st + rootcore.st_ipc_buf)
+    slot = 999
+    mut p: u64 = 0
+    while p < virtio_pages do
+        frame := sel4.read_u64(caps_addr + (p * 8))
+        rootcore.check_err("probe_vio_map", rootcore.map_page_attr(st, sel4.cap_init_vspace, frame, rootcore.elf_scratch_vaddr, sel4.rights_rw, sel4.vm_attr_device))
+        mut s: u64 = 0
+        while s < 8 do
+            base := rootcore.elf_scratch_vaddr + (s * 0x200)
+            if sel4.mmio_read_u32(base + 0) == u32(0x74726976) and sel4.mmio_read_u32(base + 4) == u32(2) and sel4.mmio_read_u32(base + 8) == target_dev_id then
+                slot = (p * 8) + s
+                s = 8
+            else
+                s = s + 1
+            end if
+        end while
+        rootcore.check_err("probe_vio_unmap", sel4.page_unmap(ipc_buf, frame))
+        if slot < 32 then
+            return
+        end if
+        p = p + 1
+    end while
+end find_virtio_slot
+
+map_device_copies_to_vspace: (st: u64, target_vspace: u64, caps_addr: u64, num_pages: u64, dst_vaddr: u64) -> none =
+    ipc_buf := sel4.read_u64(st + rootcore.st_ipc_buf)
+    mut p: u64 = 0
+    while p < num_pages do
+        orig := sel4.read_u64(caps_addr + (p * 8))
+        dup := rootcore.alloc_slot(st)
+        rootcore.check_err("copy_dev_frame", sel4.cnode_copy(ipc_buf, sel4.cap_init_cnode, dup, sel4.cspace_depth_root, sel4.cap_init_cnode, orig, sel4.cspace_depth_root, sel4.rights_all))
+        rootcore.check_err("map_dev_drv", rootcore.map_page_attr(st, target_vspace, dup, dst_vaddr + (p * sel4.page_size), sel4.rights_rw, sel4.vm_attr_device))
+        p = p + 1
+    end while
+end map_device_copies_to_vspace
+
+alloc_dma_for_vspace: (st: u64, bi: u64, target_vspace: u64) -> (dma_paddr: u64) =
+    ipc_buf := sel4.read_u64(st + rootcore.st_ipc_buf)
+    main_ut := sel4.read_u64(st + rootcore.st_ram_untyped)
+    used_dma_ut := sel4.read_u64(st + rootcore.st_dma_used_ut)
+    ut_start := sel4.read_u64(bi + rootcore.bi_off_untyped_start)
+    ut_end := sel4.read_u64(bi + rootcore.bi_off_untyped_end)
+    ut_count := ut_end - ut_start
+    ut_list := bi + rootcore.bi_off_untyped_list
+    dma_paddr = 0
+    mut i: u64 = 0
+    while i < ut_count do
+        ut_cap := ut_start + i
+        desc := ut_list + (i * rootcore.bi_untyped_desc_size)
+        if sel4.read_u8(desc + 9) == 0 and ut_cap <> main_ut and ut_cap > used_dma_ut and u64(sel4.read_u8(desc + 8)) >= sel4.obj_small_page_bits then
+            frame := rootcore.alloc_slot(st)
+            if sel4.untyped_retype(ipc_buf, ut_cap, sel4.obj_small_page, sel4.obj_small_page_bits, sel4.cap_init_cnode, 0, 0, frame, 1) == sel4.no_error then
+                paddr := sel4.read_u64(desc)
+                rootcore.check_err("dma_stage_map", rootcore.map_page_attr(st, sel4.cap_init_vspace, frame, rootcore.elf_scratch_vaddr, sel4.rights_rw, sel4.vm_attr_device))
+                sel4.write_u64(rootcore.elf_scratch_vaddr + dma_off_paddr, paddr)
+                rootcore.check_err("dma_stage_unmap", sel4.page_unmap(ipc_buf, frame))
+                rootcore.check_err("dma_drv_map", rootcore.map_page_attr(st, target_vspace, frame, dma_vaddr, sel4.rights_rw, sel4.vm_attr_device))
+                sel4.write_u64(st + rootcore.st_dma_used_ut, ut_cap)
+                dma_paddr = paddr
+                return
+            end if
+        end if
+        i = i + 1
+    end while
+end alloc_dma_for_vspace
+
+public boot_drivers: (st: u64, bi: u64, tar_start: u64, tar_end: u64, uart_ep: u64, blk_ep: u64, ninep_ep: u64, sring_caps_buf: u64) -> (base_active: u64, first_seq_pid: u64) =
+    ipc_buf := sel4.read_u64(st + rootcore.st_ipc_buf)
+    uartd_elf := tar.find(tar_start, tar_end, "uartd.elf")
+    blkd_elf := tar.find(tar_start, tar_end, "blkd.elf")
+    ninepd_elf := tar.find(tar_start, tar_end, "ninepd.elf")
+
+    -- 1. PL011 IRQ-33 `uartd.elf`
+    pl011_caps_buf := ipc_buf + 0xB00
+    if retype_device_frames(st, bi, pl011_paddr, 1, pl011_caps_buf) then
+        uart_irq := rootcore.alloc_slot(st)
+        rootcore.check_err("irq_get_pl011", sel4.irq_control_get(ipc_buf, pl011_irq, sel4.cap_init_cnode, uart_irq, sel4.cspace_depth_root))
+        uart_ntfn := rootcore.alloc_object(st, sel4.obj_notification, sel4.obj_notification_bits)
+        uart_ntfn_badged := rootcore.alloc_slot(st)
+        rootcore.check_err("mint_uart_ntfn", sel4.cnode_mint(ipc_buf, sel4.cap_init_cnode, uart_ntfn_badged, sel4.cspace_depth_root, sel4.cap_init_cnode, uart_ntfn, sel4.cspace_depth_root, sel4.rights_all, pl011_irq_badge))
+        rootcore.check_err("irq_set_ntfn", sel4.irq_handler_set_notification(ipc_buf, uart_irq, uart_ntfn_badged))
+
+        t_uart := rootcore.load_elf_manifest(st, uartd_elf, uart_ep, uart_irq, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+        uart_vs := sel4.read_u64(st + rootcore.st_last_vspace)
+        map_device_copies_to_vspace(st, uart_vs, pl011_caps_buf, 1, pl011_vaddr)
+        rootcore.check_err("bind_uart_ntfn", sel4.tcb_bind_notification(ipc_buf, t_uart, uart_ntfn))
+        rootcore.check_err("resume_uartd", sel4.tcb_resume(ipc_buf, t_uart))
+        ipc.console_write(ipc_buf, uart_ep, "[uartd.elf] isolated PL011 IRQ-33 driver online.\n")
+    end if
+
+    -- 2. VirtIO-MMIO `blkd.elf` + `ninepd.elf`
+    virtio_caps_buf := ipc_buf + 0xB40
+    if retype_device_frames(st, bi, virtio_paddr, virtio_pages, virtio_caps_buf) then
+        blk_slot := find_virtio_slot(st, virtio_caps_buf, u32(2))
+        mut blk_irq: u64 = 0
+        mut blk_ntfn: u64 = 0
+        if blk_slot < 32 then
+            blk_irq = rootcore.alloc_slot(st)
+            rootcore.check_err("irq_get_blk", sel4.irq_control_get(ipc_buf, virtio_irq_base + blk_slot, sel4.cap_init_cnode, blk_irq, sel4.cspace_depth_root))
+            blk_ntfn = rootcore.alloc_object(st, sel4.obj_notification, sel4.obj_notification_bits)
+            blk_ntfn_badged := rootcore.alloc_slot(st)
+            rootcore.check_err("mint_blk_ntfn", sel4.cnode_mint(ipc_buf, sel4.cap_init_cnode, blk_ntfn_badged, sel4.cspace_depth_root, sel4.cap_init_cnode, blk_ntfn, sel4.cspace_depth_root, sel4.rights_all, blk_irq_badge))
+            rootcore.check_err("irq_set_blk", sel4.irq_handler_set_notification(ipc_buf, blk_irq, blk_ntfn_badged))
+        end if
+        sel4.write_u64(st + rootcore.st_irq_ntfn, blk_ntfn)
+        t_blk := rootcore.load_elf_manifest(st, blkd_elf, blk_ep, blk_irq, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+        sel4.write_u64(st + rootcore.st_irq_ntfn, 0)
+        blk_vs := sel4.read_u64(st + rootcore.st_last_vspace)
+        map_device_copies_to_vspace(st, blk_vs, virtio_caps_buf, virtio_pages, virtio_vaddr)
+        _ = alloc_dma_for_vspace(st, bi, blk_vs)
+        mut spg: u64 = 0
+        while spg < rootcore.blk_sring_pages do
+            sf := sel4.read_u64(sring_caps_buf + (spg * 8))
+            rootcore.check_err("map_blk_sring", rootcore.map_page(st, blk_vs, sf, rootcore.blk_sring_vaddr + (spg * sel4.page_size), sel4.rights_rw))
+            spg = spg + 1
+        end while
+        rootcore.check_err("resume_blkd", sel4.tcb_resume(ipc_buf, t_blk))
+        ipc.console_write(ipc_buf, uart_ep, "[blkd.elf] isolated virtio-blk + sring + IRQ driver online.\n")
+
+        ninep_slot := find_virtio_slot(st, virtio_caps_buf, u32(9))
+        mut ninep_irq: u64 = 0
+        mut ninep_ntfn: u64 = 0
+        if ninep_slot < 32 then
+            ninep_irq = rootcore.alloc_slot(st)
+            rootcore.check_err("irq_get_9p", sel4.irq_control_get(ipc_buf, virtio_irq_base + ninep_slot, sel4.cap_init_cnode, ninep_irq, sel4.cspace_depth_root))
+            ninep_ntfn = rootcore.alloc_object(st, sel4.obj_notification, sel4.obj_notification_bits)
+            ninep_ntfn_badged := rootcore.alloc_slot(st)
+            rootcore.check_err("mint_9p_ntfn", sel4.cnode_mint(ipc_buf, sel4.cap_init_cnode, ninep_ntfn_badged, sel4.cspace_depth_root, sel4.cap_init_cnode, ninep_ntfn, sel4.cspace_depth_root, sel4.rights_all, ninep_irq_badge))
+            rootcore.check_err("irq_set_9p", sel4.irq_handler_set_notification(ipc_buf, ninep_irq, ninep_ntfn_badged))
+        end if
+        sel4.write_u64(st + rootcore.st_irq_ntfn, ninep_ntfn)
+        t_9p := rootcore.load_elf_manifest(st, ninepd_elf, ninep_ep, ninep_irq, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+        sel4.write_u64(st + rootcore.st_irq_ntfn, 0)
+        ninep_vs := sel4.read_u64(st + rootcore.st_last_vspace)
+        map_device_copies_to_vspace(st, ninep_vs, virtio_caps_buf, virtio_pages, virtio_vaddr)
+        _ = alloc_dma_for_vspace(st, bi, ninep_vs)
+        rootcore.check_err("resume_9pd", sel4.tcb_resume(ipc_buf, t_9p))
+        ipc.console_write(ipc_buf, uart_ep, "[9pd.elf] isolated virtio-9p + IRQ driver (/host) online.\n")
+    end if
+
+    base_active = 5
+    first_seq_pid = 6
+end boot_drivers
+
+public banner_text: () -> (s: []u8) =
+    s = "  Signet (aarch64): Minimal TCB + Slabs + Non-Blocking procmgr\n"
+end banner_text
+
+public ps_banner: () -> (s: []u8) =
+    s = "Signet procmgr (aarch64, non-blocking + 256 KiB slabs):\n  Active isolated ELFs: "
+end ps_banner
+
+public caps_header: () -> (s: []u8) =
+    s = "PID  Binary     State    CSpace & Slab\n  1  uartd.elf  running  PL011 MMIO + IRQ 33 + sring\n  2  blkd.elf   running  virtio-blk MMIO + DMA + sring + IRQ\n  3  9pd.elf    running  virtio-9p MMIO + DMA + IRQ (/host)\n  4  vfsd.elf   running  gefs CoW B-tree + sring + blk_ep\n  5  shell.elf  running  uart, vfs(RW/RO), procmgr, blk, 9p\n"
+end caps_header

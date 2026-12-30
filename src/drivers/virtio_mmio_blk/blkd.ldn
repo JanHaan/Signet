@@ -211,15 +211,6 @@ virtio_blk_io: (ipc_buf: u64, dev: u64, dma_paddr: u64, is_write: u64, sector: u
     ok = virtio_blk_submit_batch(ipc_buf, dev, 1) and sel4.read_u8(blk_dma_vaddr + dma_off_status) == u8(0)
 end virtio_blk_io
 
-link(symbol: "_start")
-public extern(naked) user_start: () -> none =
-    assembler.block("""
-        bl app_main
-    1:
-        b 1b
-    """)
-end user_start
-
 link(symbol: "app_main")
 public app_main: (ipc_buf: u64) -> none =
     dma_paddr := sel4.read_u64(blk_dma_vaddr + dma_off_paddr)
