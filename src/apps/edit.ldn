@@ -1,0 +1,253 @@
+-- Standalone Signet Terminal Editor (edit.elf)
+-- Runs in its own isolated seL4 VSpace and manifest-derived attenuated CSpace:
+--   slot 1 = CONSOLE (uartd OP_READ / OP_WRITE)
+--   slot 2 = VFS     (vfsd OP_READ / OP_WRITE; may be attenuated to RO by caller!)
+--   slot 3 = DONE    (completion notification ep)
+
+sys_call: i64 = -1
+sys_send: i64 = -3
+
+op_read: u64 = 3
+op_write: u64 = 4
+
+status_ok: u64 = 0
+status_perm_denied: u64 = 3
+
+read_u64: (ptr_addr: u64) -> (val: u64) =
+    val = assembler.block(
+        "ldr {res}, [{p}]",
+        out res: u64 at general,
+        in p: u64 at general = ptr_addr
+    )
+end read_u64
+
+read_u8: (ptr_addr: u64) -> (val: u8) =
+    raw := assembler.block(
+        "ldrb {res}, [{p}]",
+        out res: u32 at general,
+        in p: u64 at general = ptr_addr
+    )
+    val = u8(raw & 0xFF)
+end read_u8
+
+write_u8: (ptr_addr: u64, val: u8) -> none =
+    assembler.block(
+        "strb {v}, [{p}]",
+        in p: u64 at general = ptr_addr,
+        in v: u32 at general = u32(val)
+    )
+end write_u8
+
+msg_info_new: (label: u64, caps_unwrapped: u64, extra_caps: u64, length: u64) -> (tag: u64) =
+    tag = ((label & 0xFFFFFFFFFFFFF) << 12) | ((caps_unwrapped & 0x7) << 9) | ((extra_caps & 0x3) << 7) | (length & 0x7F)
+end msg_info_new
+
+sel4_syscall_raw: (sys: i64, dest: u64, info: u64, mr0: u64, mr1: u64, mr2: u64, mr3: u64, out_buf: u64) -> none =
+    assembler.block(
+        "svc #0\nstr x0, [x9, #0]\nstr x1, [x9, #8]\nstr x2, [x9, #16]\nstr x3, [x9, #24]\nstr x4, [x9, #32]\nstr x5, [x9, #40]",
+        in a0: u64 at x0 = dest,
+        in a1: u64 at x1 = info,
+        in a2: u64 at x2 = mr0,
+        in a3: u64 at x3 = mr1,
+        in a4: u64 at x4 = mr2,
+        in a5: u64 at x5 = mr3,
+        in sc: i64 at x7 = sys,
+        in ob: u64 at x9 = out_buf
+    )
+end sel4_syscall_raw
+
+console_write: (ipc_buf: u64, s: []u8) -> none =
+    scratch := ipc_buf + 0x800
+    payload := ipc_buf + 40
+    n := u64(lenof s)
+    mut i: u64 = 0
+    while i < n do
+        write_u8(payload + i, s[usize(i)])
+        i = i + 1
+    end while
+    tag := msg_info_new(0, 0, 0, 4 + ((n + 7) / 8))
+    sel4_syscall_raw(sys_call, 1, tag, op_write, 0, n, 0, scratch)
+end console_write
+
+console_write_buf: (ipc_buf: u64, buf: u64, n: u64) -> none =
+    if n == 0 then
+        return
+    end if
+    scratch := ipc_buf + 0x800
+    payload := ipc_buf + 40
+    mut i: u64 = 0
+    while i < n do
+        write_u8(payload + i, read_u8(buf + i))
+        i = i + 1
+    end while
+    tag := msg_info_new(0, 0, 0, 4 + ((n + 7) / 8))
+    sel4_syscall_raw(sys_call, 1, tag, op_write, 0, n, 0, scratch)
+end console_write_buf
+
+console_getc: (ipc_buf: u64) -> (ch: u8) =
+    scratch := ipc_buf + 0x800
+    payload := ipc_buf + 40
+    tag := msg_info_new(0, 0, 0, 3)
+    mut got := false
+    ch = 0
+    while not got do
+        sel4_syscall_raw(sys_call, 1, tag, op_read, 0, 1, 0, scratch)
+        st := read_u64(scratch + 16)
+        n := read_u64(scratch + 24)
+        if st == status_ok and n > 0 then
+            ch = read_u8(payload)
+            got = true
+        end if
+    end while
+end console_getc
+
+read_line: (ipc_buf: u64, dst: u64, max_len: u64) -> (line_len: u64) =
+    line_len = 0
+    mut done := false
+    while not done do
+        ch := console_getc(ipc_buf)
+        if ch == u8(13) or ch == u8(10) then
+            console_write(ipc_buf, "\n")
+            done = true
+        else
+            if (ch == u8(127) or ch == u8(8)) and line_len > 0 then
+                line_len = line_len - 1
+                console_write(ipc_buf, "\x08 \x08")
+            else
+                if ch >= u8(32) and ch < u8(127) and line_len < max_len then
+                    write_u8(dst + line_len, ch)
+                    line_len = line_len + 1
+                    console_write_buf(ipc_buf, dst + line_len - 1, 1)
+                end if
+            end if
+        end if
+    end while
+end read_line
+
+link(symbol: "_start")
+public extern(naked) user_start: () -> none =
+    assembler.block("""
+        bl app_main
+    1:
+        wfi
+        b 1b
+    """)
+end user_start
+
+link(symbol: "app_main")
+public app_main: (ipc_buf: u64) -> none =
+    scratch := ipc_buf + 0x800
+    payload := ipc_buf + 40
+
+    -- Keep filename, line buffer, and document buffer inside the 4 KiB IPC page:
+    --   name_buf @ +0x900 (64 bytes)
+    --   line_buf @ +0x940 (128 bytes)
+    --   doc_buf  @ +0xA00 (768 bytes)
+    name_buf := ipc_buf + 0x900
+    line_buf := ipc_buf + 0x940
+    doc_buf := ipc_buf + 0xA00
+
+    console_write(ipc_buf, "[edit.elf] Signet Editor (commands: :p print, :c clear, :w save, :q quit)\n")
+    console_write(ipc_buf, "file> ")
+    name_len := read_line(ipc_buf, name_buf, 40)
+
+    -- Load existing file via VFS capability (slot 2)
+    mut doc_len: u64 = 0
+    if name_len > 0 then
+        mut i: u64 = 0
+        while i < name_len do
+            write_u8(payload + i, read_u8(name_buf + i))
+            i = i + 1
+        end while
+        rtag := msg_info_new(0, 0, 0, 4 + ((name_len + 7) / 8))
+        sel4_syscall_raw(sys_call, 2, rtag, op_read, name_len, 0, 0, scratch)
+        rst := read_u64(scratch + 16)
+        rn := read_u64(scratch + 24)
+        if rst == status_ok then
+            mut k: u64 = 0
+            while k < rn and k < 700 do
+                write_u8(doc_buf + k, read_u8(payload + k))
+                k = k + 1
+            end while
+            doc_len = k
+            console_write(ipc_buf, "--- loaded ---\n")
+            console_write_buf(ipc_buf, doc_buf, doc_len)
+            console_write(ipc_buf, "--------------\n")
+        else
+            console_write(ipc_buf, "(new file)\n")
+        end if
+    end if
+
+    -- Interactive edit loop
+    mut running := true
+    while running do
+        console_write(ipc_buf, "edit> ")
+        llen := read_line(ipc_buf, line_buf, 120)
+        if llen == 2 and read_u8(line_buf) == u8(58) then
+            cmd := read_u8(line_buf + 1)
+            if cmd == u8(113) then
+                -- :q quit
+                running = false
+            end if
+            if cmd == u8(112) then
+                -- :p print buffer
+                console_write(ipc_buf, "--- buffer ---\n")
+                console_write_buf(ipc_buf, doc_buf, doc_len)
+                console_write(ipc_buf, "--------------\n")
+            end if
+            if cmd == u8(99) then
+                -- :c clear buffer
+                doc_len = 0
+                console_write(ipc_buf, "(cleared)\n")
+            end if
+            if cmd == u8(119) then
+                -- :w save via VFS capability (slot 2)
+                mut i: u64 = 0
+                while i < name_len do
+                    write_u8(payload + i, read_u8(name_buf + i))
+                    i = i + 1
+                end while
+                mut j: u64 = 0
+                while j < doc_len and (name_len + j) < 880 do
+                    write_u8(payload + name_len + j, read_u8(doc_buf + j))
+                    j = j + 1
+                end while
+                total := name_len + j
+                wtag := msg_info_new(0, 0, 0, 4 + ((total + 7) / 8))
+                sel4_syscall_raw(sys_call, 2, wtag, op_write, name_len, j, 0, scratch)
+                wst := read_u64(scratch + 16)
+                if wst == status_ok then
+                    console_write(ipc_buf, "saved!\n")
+                else
+                    if wst == status_perm_denied then
+                        console_write(ipc_buf, "ERR_PERM_DENIED (VFS cap attenuated to RO!)\n")
+                    else
+                        console_write(ipc_buf, "save failed\n")
+                    end if
+                end if
+            end if
+        else
+            -- Append line + newline to document buffer
+            mut i: u64 = 0
+            while i < llen and doc_len < 750 do
+                write_u8(doc_buf + doc_len, read_u8(line_buf + i))
+                doc_len = doc_len + 1
+                i = i + 1
+            end while
+            if doc_len < 750 then
+                write_u8(doc_buf + doc_len, u8(10))
+                doc_len = doc_len + 1
+            end if
+        end if
+    end while
+
+    -- Notify procmgr on slot 3 (DONE)
+    done_tag := msg_info_new(0, 0, 0, 1)
+    sel4_syscall_raw(sys_send, 3, done_tag, 1, 0, 0, 0, scratch)
+    while true do
+    end while
+end app_main
+
+public main: () -> (code: i32) =
+    code = 0
+end main

@@ -14,12 +14,21 @@ build: $(BUILD_DIR)/build.ninja
 $(BUILD_DIR)/build.ninja: CMakeLists.txt
 	cmake -G Ninja -B $(BUILD_DIR) -S .
 
-run: build
+DISK_IMG  := build/disk.img
+
+$(DISK_IMG):
+	mkdir -p build
+	dd if=/dev/zero of=$(DISK_IMG) bs=1024 count=1024 status=none
+
+run: build $(DISK_IMG)
 	qemu-system-aarch64 \
 		-machine virt \
 		-cpu cortex-a53 \
 		-m size=2048 \
 		-nographic \
+		-global virtio-mmio.force-legacy=false \
+		-drive file=$(DISK_IMG),if=none,format=raw,id=hd0 \
+		-device virtio-blk-device,drive=hd0 \
 		-kernel $(IMAGE)
 
 clean:

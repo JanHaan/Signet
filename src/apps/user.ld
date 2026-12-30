@@ -14,7 +14,7 @@ SECTIONS {
     } :text
 
     .rodata : ALIGN(4096) {
-        *(EXCLUDE_FILE(*hello_caps.o) .rodata EXCLUDE_FILE(*hello_caps.o) .rodata.*)
+        *(EXCLUDE_FILE(*_caps.o) .rodata EXCLUDE_FILE(*_caps.o) .rodata.*)
     } :text
 
     .data : ALIGN(4096) {
@@ -28,7 +28,7 @@ SECTIONS {
 
     .signet.caps : ALIGN(8) {
         KEEP(*(.signet.caps))
-        KEEP(*hello_caps.o(.rodata.landin_datum_*))
+        KEEP(*_caps.o(.rodata.landin_datum_*))
     } :caps
 
     /DISCARD/ : {

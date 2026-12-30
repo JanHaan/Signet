@@ -64,6 +64,48 @@ add_custom_command(
     COMMENT "Embedding hello.elf into root task initrd object"
 )
 
+set(EDIT_ASM "${CMAKE_CURRENT_BINARY_DIR}/edit.s")
+set(EDIT_CAPS_ASM "${CMAKE_CURRENT_BINARY_DIR}/edit_caps.s")
+set(EDIT_CAPS_O "${CMAKE_CURRENT_BINARY_DIR}/edit_caps.o")
+set(EDIT_ELF "${CMAKE_CURRENT_BINARY_DIR}/edit.elf")
+set(EDIT_OBJ "${CMAKE_CURRENT_BINARY_DIR}/edit_elf.o")
+add_custom_command(
+    OUTPUT "${EDIT_ASM}"
+    COMMAND refine compile --target=linux-arm64 --emit=asm
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/edit.ldn" -o "${EDIT_ASM}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/edit.ldn"
+    COMMENT "Compiling Signet userland app edit.ldn to arm64 assembly"
+)
+add_custom_command(
+    OUTPUT "${EDIT_CAPS_ASM}"
+    COMMAND refine compile --target=linux-arm64 --emit=asm
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/edit_caps.ldn" -o "${EDIT_CAPS_ASM}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/edit_caps.ldn"
+    COMMENT "Compiling Signet capability manifest edit_caps.ldn"
+)
+add_custom_command(
+    OUTPUT "${EDIT_CAPS_O}"
+    COMMAND gcc -c "${EDIT_CAPS_ASM}" -o "${EDIT_CAPS_O}"
+    DEPENDS "${EDIT_CAPS_ASM}"
+    COMMENT "Assembling edit_caps.o"
+)
+add_custom_command(
+    OUTPUT "${EDIT_ELF}"
+    COMMAND gcc -nostdlib -nostartfiles -static -Wl,-e,_start -Wl,--allow-multiple-definition
+            -T "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/user.ld"
+            "${EDIT_ASM}" "${EDIT_CAPS_O}" -o "${EDIT_ELF}"
+    DEPENDS "${EDIT_ASM}" "${EDIT_CAPS_O}" "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/user.ld"
+    COMMENT "Linking standalone Signet binary edit.elf with .signet.caps"
+)
+add_custom_command(
+    OUTPUT "${EDIT_OBJ}"
+    COMMAND objcopy -I binary -O elf64-littleaarch64 -B aarch64
+            edit.elf "${EDIT_OBJ}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    DEPENDS "${EDIT_ELF}"
+    COMMENT "Embedding edit.elf into root task initrd object"
+)
+
 set(ROOT_ASM "${CMAKE_CURRENT_BINARY_DIR}/root.s")
 add_custom_command(
     OUTPUT "${ROOT_ASM}"
@@ -76,6 +118,7 @@ add_custom_command(
 add_executable(landin_root
     "${ROOT_ASM}"
     "${HELLO_OBJ}"
+    "${EDIT_OBJ}"
 )
 set_target_properties(landin_root PROPERTIES
     LINKER_LANGUAGE C

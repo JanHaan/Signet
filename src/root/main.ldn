@@ -72,6 +72,9 @@ status_would_block: u64 = 4
 
 pl011_paddr: u64 = 0x09000000
 pl011_vaddr: u64 = 0x30000000
+virtio_paddr: u64 = 0x0A000000
+virtio_vaddr: u64 = 0x31000000
+blk_dma_vaddr: u64 = 0x32000000
 vfs_vaddr: u64 = 0x40000000
 
 -- ============================================================================
@@ -136,6 +139,26 @@ write_u8: (ptr_addr: u64, val: u8) -> none =
         in v: u32 at general = u32(val)
     )
 end write_u8
+
+write_u16: (ptr_addr: u64, val: u64) -> none =
+    assembler.block(
+        "strh {v}, [{p}]",
+        in p: u64 at general = ptr_addr,
+        in v: u32 at general = u32(val & 0xFFFF)
+    )
+end write_u16
+
+write_u32: (ptr_addr: u64, val: u64) -> none =
+    assembler.block(
+        "str {v}, [{p}]",
+        in p: u64 at general = ptr_addr,
+        in v: u32 at general = u32(val & 0xFFFFFFFF)
+    )
+end write_u32
+
+dsb_sy: () -> none =
+    assembler.block("dsb sy")
+end dsb_sy
 
 mmio_read_u32: (ptr_addr: u64) -> (val: u32) =
     val = assembler.block(
@@ -536,7 +559,7 @@ public vfsd_entry: (ipc_buf: u64) -> none =
     -- Seed initial files + synthetic proc/caps
     vfs_seed_file(0, "README.txt", "Welcome to Signet OS! Capability-native aarch64 OS written in Landin atop raw seL4.\n")
     vfs_seed_file(1, "hello.ldn", "public main: () -> (code: i32) = code = 0 end main\n")
-    vfs_seed_file(2, "proc/caps", "Process   CSpace (attenuated)\n  uartd   slot 1 = uart_ep (PL011 MMIO 0x09000000)\n  vfsd    slot 1 = vfs_ep  (16 KiB tmpfs + /proc)\n  shell   slot 1 = uart_ep, slot 2 = vfs(RW), slot 3 = vfs(RO), slot 4 = procmgr\n  hello   built from .signet.caps ELF manifest (slot 1 = CONSOLE, slot 2 = DONE)\n")
+    vfs_seed_file(2, "proc/caps", "Process   CSpace (attenuated)\n  uartd   slot 1 = uart_ep (PL011 MMIO 0x09000000)\n  blkd    slot 1 = blk_ep  (virtio-blk MMIO 0x0A000000 + DMA)\n  vfsd    slot 1 = vfs_ep  (16 KiB tmpfs + /proc)\n  shell   slot 1 = uart, slot 2 = vfs(RW), slot 3 = vfs(RO), slot 4 = procmgr, slot 5 = blk\n  hello   .signet.caps: slot 1 = CONSOLE, slot 2 = DONE\n  edit    .signet.caps: slot 1 = CONSOLE, slot 2 = VFS(RW & policy), slot 3 = DONE\n")
 
     scratch := ipc_buf + 0x800
     payload_base := ipc_buf + 40
@@ -753,8 +776,8 @@ end shell_write_cmd
 link(symbol: "shell_entry")
 public shell_entry: (ipc_buf: u64) -> none =
     console_write(ipc_buf, 1, "\n========================================\n")
-    console_write(ipc_buf, 1, "  Signet OS Shell (uartd + vfsd + procmgr)\n")
-    console_write(ipc_buf, 1, "  Commands: help, ls, cat, write, ro-write, caps, run hello\n")
+    console_write(ipc_buf, 1, "  Signet OS Shell (uartd + blkd + vfsd + procmgr)\n")
+    console_write(ipc_buf, 1, "  Commands: help, ls, cat, write, ro-write, caps, run, blk-read, blk-write\n")
     console_write(ipc_buf, 1, "========================================\n")
 
     line_buf := ipc_buf + 0xC00
@@ -790,8 +813,11 @@ public shell_entry: (ipc_buf: u64) -> none =
                 console_write(ipc_buf, 1, "  cat <file>         read file via vfsd\n")
                 console_write(ipc_buf, 1, "  write <f> <txt>    write via RW cap (slot 2)\n")
                 console_write(ipc_buf, 1, "  ro-write <f> <t>   attempt write via RO cap (slot 3)\n")
-                console_write(ipc_buf, 1, "  caps               inspect /proc/caps\n")
-                console_write(ipc_buf, 1, "  run hello          spawn hello.elf via .signet.caps manifest\n")
+                console_write(ipc_buf, 1, "  caps                  inspect /proc/caps\n")
+                console_write(ipc_buf, 1, "  run hello             spawn hello.elf via .signet.caps\n")
+                console_write(ipc_buf, 1, "  run [--ro|--rw] edit  spawn edit.elf (attenuating VFS cap)\n")
+                console_write(ipc_buf, 1, "  blk-read <sec>        read persistent sector from virtio-blk (slot 5)\n")
+                console_write(ipc_buf, 1, "  blk-write <sec> <txt> write persistent sector to virtio-blk (slot 5)\n")
             else
                 if buf_starts_with(line_buf, line_len, "ls") then
                     tag := msg_info_new(0, 0, 0, 2)
@@ -824,15 +850,105 @@ public shell_entry: (ipc_buf: u64) -> none =
                                 if buf_starts_with(line_buf, line_len, "ro-write ") then
                                     shell_write_cmd(ipc_buf, 3, line_buf + 9, line_len - 9)
                                 else
-                                    if buf_starts_with(line_buf, line_len, "run hello") then
-                                        tag := msg_info_new(0, 0, 0, 2)
-                                        sel4_syscall_raw(sys_call, 4, tag, op_spawn, 1, 0, 0, scratch)
-                                        st_code := read_u64(scratch + 16)
-                                        if st_code <> status_ok then
-                                            console_write(ipc_buf, 1, "spawn failed\n")
+                                    if buf_starts_with(line_buf, line_len, "run ") then
+                                        mut app_id: u64 = 0
+                                        mut vfs_policy: u64 = 3 -- default RW
+                                        if buf_starts_with(line_buf + 4, line_len - 4, "hello") then
+                                            app_id = 1
+                                        end if
+                                        if buf_starts_with(line_buf + 4, line_len - 4, "edit") then
+                                            app_id = 2
+                                            vfs_policy = 3
+                                        end if
+                                        if buf_starts_with(line_buf + 4, line_len - 4, "--ro edit") then
+                                            app_id = 2
+                                            vfs_policy = 1
+                                        end if
+                                        if buf_starts_with(line_buf + 4, line_len - 4, "--rw edit") then
+                                            app_id = 2
+                                            vfs_policy = 3
+                                        end if
+                                        if buf_starts_with(line_buf + 4, line_len - 4, "--ro hello") then
+                                            app_id = 1
+                                            vfs_policy = 1
+                                        end if
+                                        if buf_starts_with(line_buf + 4, line_len - 4, "--rw hello") then
+                                            app_id = 1
+                                            vfs_policy = 3
+                                        end if
+                                        if app_id <> 0 then
+                                            tag := msg_info_new(0, 0, 0, 3)
+                                            sel4_syscall_raw(sys_call, 4, tag, op_spawn, app_id, vfs_policy, 0, scratch)
+                                            st_code := read_u64(scratch + 16)
+                                            if st_code <> status_ok then
+                                                console_write(ipc_buf, 1, "spawn failed\n")
+                                            end if
+                                        else
+                                            console_write(ipc_buf, 1, "usage: run [--ro|--rw] <hello|edit>\n")
                                         end if
                                     else
-                                        console_write(ipc_buf, 1, "unknown command (try 'help')\n")
+                                        if buf_starts_with(line_buf, line_len, "blk-read ") then
+                                            -- Single-digit or multi-digit sector number
+                                            mut sec: u64 = 0
+                                            mut si: u64 = 9
+                                            while si < line_len do
+                                                c := read_u8(line_buf + si)
+                                                if c >= u8(48) and c <= u8(57) then
+                                                    sec = (sec * 10) + u64(c - u8(48))
+                                                end if
+                                                si = si + 1
+                                            end while
+                                            tag := msg_info_new(0, 0, 0, 3)
+                                            sel4_syscall_raw(sys_call, 5, tag, op_read, sec, 512, 0, scratch)
+                                            bst := read_u64(scratch + 16)
+                                            if bst == status_ok then
+                                                -- Copy printable prefix up to first NUL byte
+                                                tmp := ipc_buf + 0xA00
+                                                mut k: u64 = 0
+                                                while k < 512 and read_u8(payload_base + k) <> u8(0) do
+                                                    write_u8(tmp + k, read_u8(payload_base + k))
+                                                    k = k + 1
+                                                end while
+                                                console_write_buf(ipc_buf, 1, tmp, k)
+                                                console_write(ipc_buf, 1, "\n")
+                                            else
+                                                console_write(ipc_buf, 1, "blk-read error\n")
+                                            end if
+                                        else
+                                            if buf_starts_with(line_buf, line_len, "blk-write ") then
+                                                -- Parse "<sec> <text>"
+                                                mut sec: u64 = 0
+                                                mut si: u64 = 10
+                                                while si < line_len and read_u8(line_buf + si) <> u8(32) do
+                                                    c := read_u8(line_buf + si)
+                                                    if c >= u8(48) and c <= u8(57) then
+                                                        sec = (sec * 10) + u64(c - u8(48))
+                                                    end if
+                                                    si = si + 1
+                                                end while
+                                                if si + 1 < line_len then
+                                                    txt_start := si + 1
+                                                    txt_len := line_len - txt_start
+                                                    mut k: u64 = 0
+                                                    while k < txt_len and k < 511 do
+                                                        write_u8(payload_base + k, read_u8(line_buf + txt_start + k))
+                                                        k = k + 1
+                                                    end while
+                                                    tag := msg_info_new(0, 0, 0, 4 + ((k + 7) / 8))
+                                                    sel4_syscall_raw(sys_call, 5, tag, op_write, sec, k, 0, scratch)
+                                                    bst := read_u64(scratch + 16)
+                                                    if bst == status_ok then
+                                                        console_write(ipc_buf, 1, "blk-write ok (persisted to disk)\n")
+                                                    else
+                                                        console_write(ipc_buf, 1, "blk-write error\n")
+                                                    end if
+                                                else
+                                                    console_write(ipc_buf, 1, "usage: blk-write <sec> <text>\n")
+                                                end if
+                                            else
+                                                console_write(ipc_buf, 1, "unknown command (try 'help')\n")
+                                            end if
+                                        end if
                                     end if
                                 end if
                             end if
@@ -852,6 +968,292 @@ get_shell_addr: () -> (fn_addr: u64) =
 end get_shell_addr
 
 -- ============================================================================
+-- Phase 2e: Isolated VirtIO-Blk Driver (blkd) for Persistent Disk Storage
+-- ============================================================================
+-- DMA page layout @ blk_dma_vaddr (4 KiB, known physical addr stored at blk_dma_vaddr + 0xF00):
+--   +0x000: virtq_desc[8]   (8 * 16 = 128 bytes)
+--   +0x100: virtq_avail     (flags:u16, idx:u16, ring[8]:u16)
+--   +0x200: virtq_used      (flags:u16, idx:u16, ring[8]:{id:u32, len:u32})
+--   +0x300: virtio_blk_req  (type:u32, reserved:u32, sector:u64)
+--   +0x310: status byte     (u8)
+--   +0x400: 512-byte sector data buffer
+--   +0xF00: dma_paddr (u64, written by root task before spawning blkd)
+
+virtio_blk_find: () -> (dev_base: u64) =
+    dev_base = 0
+    mut slot: u64 = 0
+    while slot < 32 do
+        base := virtio_vaddr + (slot * 0x200)
+        magic := mmio_read_u32(base + 0x000)
+        ver := mmio_read_u32(base + 0x004)
+        dev_id := mmio_read_u32(base + 0x008)
+        if magic == 0x74726976 and ver == 2 and dev_id == 2 then
+            dev_base = base
+            return
+        end if
+        slot = slot + 1
+    end while
+end virtio_blk_find
+
+virtio_blk_init: (dev: u64, dma_paddr: u64) -> (ok: bool) =
+    -- Reset device
+    mmio_write_u32(dev + 0x070, 0)
+    -- ACKNOWLEDGE (1) | DRIVER (2)
+    mmio_write_u32(dev + 0x070, 1)
+    mmio_write_u32(dev + 0x070, 3)
+
+    -- Negotiate VIRTIO_F_VERSION_1 (bit 32 = word 1, bit 0)
+    mmio_write_u32(dev + 0x024, 0)
+    mmio_write_u32(dev + 0x020, 0)
+    mmio_write_u32(dev + 0x024, 1)
+    mmio_write_u32(dev + 0x020, 1)
+
+    -- FEATURES_OK (8)
+    mmio_write_u32(dev + 0x070, 11)
+    if (mmio_read_u32(dev + 0x070) & 8) == 0 then
+        ok = false
+        return
+    end if
+
+    -- Zero DMA ring area (first 1 KiB)
+    mut z: u64 = 0
+    while z < 1024 do
+        write_u64(blk_dma_vaddr + z, 0)
+        z = z + 8
+    end while
+    dsb_sy()
+
+    -- Configure Queue 0 (size = 8)
+    mmio_write_u32(dev + 0x030, 0)
+    mmio_write_u32(dev + 0x038, 8)
+    desc_p := dma_paddr + 0x000
+    avail_p := dma_paddr + 0x100
+    used_p := dma_paddr + 0x200
+    mmio_write_u32(dev + 0x080, u32(desc_p & 0xFFFFFFFF))
+    mmio_write_u32(dev + 0x084, u32(desc_p >> 32))
+    mmio_write_u32(dev + 0x090, u32(avail_p & 0xFFFFFFFF))
+    mmio_write_u32(dev + 0x094, u32(avail_p >> 32))
+    mmio_write_u32(dev + 0x0A0, u32(used_p & 0xFFFFFFFF))
+    mmio_write_u32(dev + 0x0A4, u32(used_p >> 32))
+    mmio_write_u32(dev + 0x044, 1)
+
+    -- DRIVER_OK (4) -> total 15
+    mmio_write_u32(dev + 0x070, 15)
+    ok = true
+end virtio_blk_init
+
+virtio_blk_io: (dev: u64, dma_paddr: u64, is_write: u64, sector: u64) -> (ok: bool) =
+    -- Build virtio_blk_req header @ +0x300
+    write_u32(blk_dma_vaddr + 0x300, is_write) -- 0 = IN (read), 1 = OUT (write)
+    write_u32(blk_dma_vaddr + 0x304, 0)
+    write_u64(blk_dma_vaddr + 0x308, sector)
+    write_u8(blk_dma_vaddr + 0x310, u8(0xFF))
+
+    -- desc[0]: header (16 bytes, device reads, NEXT=1 -> desc 1)
+    d0 := blk_dma_vaddr + 0x000
+    write_u64(d0 + 0, dma_paddr + 0x300)
+    write_u32(d0 + 8, 16)
+    write_u16(d0 + 12, 1)
+    write_u16(d0 + 14, 1)
+
+    -- desc[1]: 512-byte data buffer (NEXT=1 | WRITE=2 if read, NEXT=1 if write -> desc 2)
+    d1 := blk_dma_vaddr + 0x010
+    write_u64(d1 + 0, dma_paddr + 0x400)
+    write_u32(d1 + 8, 512)
+    mut d1_flags: u64 = 1
+    if is_write == 0 then
+        d1_flags = 3
+    end if
+    write_u16(d1 + 12, d1_flags)
+    write_u16(d1 + 14, 2)
+
+    -- desc[2]: 1-byte status (WRITE=2, device writes status)
+    d2 := blk_dma_vaddr + 0x020
+    write_u64(d2 + 0, dma_paddr + 0x310)
+    write_u32(d2 + 8, 1)
+    write_u16(d2 + 12, 2)
+    write_u16(d2 + 14, 0)
+
+    -- Record current used.idx before notifying
+    prev_used := read_u16(blk_dma_vaddr + 0x202)
+    avail_idx := read_u16(blk_dma_vaddr + 0x102)
+    slot := avail_idx & 7
+    write_u16(blk_dma_vaddr + 0x104 + (slot * 2), 0)
+    dsb_sy()
+    write_u16(blk_dma_vaddr + 0x102, (avail_idx + 1) & 0xFFFF)
+    dsb_sy()
+
+    -- Ring Queue 0 doorbell
+    mmio_write_u32(dev + 0x050, 0)
+
+    -- Wait for device to advance used.idx
+    mut spins: u64 = 0
+    while read_u16(blk_dma_vaddr + 0x202) == prev_used and spins < 10000000 do
+        dsb_sy()
+        spins = spins + 1
+    end while
+    dsb_sy()
+    -- Acknowledge interrupt if raised
+    isr := mmio_read_u32(dev + 0x060)
+    if isr <> 0 then
+        mmio_write_u32(dev + 0x064, isr)
+    end if
+    ok = read_u16(blk_dma_vaddr + 0x202) <> prev_used and read_u8(blk_dma_vaddr + 0x310) == u8(0)
+end virtio_blk_io
+
+link(symbol: "blkd_entry")
+public blkd_entry: (ipc_buf: u64) -> none =
+    dma_paddr := read_u64(blk_dma_vaddr + 0xF00)
+    dev := virtio_blk_find()
+    mut ready := false
+    if dev <> 0 then
+        ready = virtio_blk_init(dev, dma_paddr)
+    end if
+
+    scratch := ipc_buf + 0x800
+    payload_base := ipc_buf + 40
+
+    sel4_syscall_raw(sys_recv, 1, 0, 0, 0, 0, 0, scratch)
+    while true do
+        op := read_u64(scratch + 16)
+        sector := read_u64(scratch + 24)
+        length := read_u64(scratch + 32)
+
+        mut rep_status: u64 = status_invalid_op
+        mut rep_mr1: u64 = 0
+        mut rep_len: u64 = 2
+
+        if ready then
+            if op == op_read then
+                mut n: u64 = length
+                if n > 512 then
+                    n = 512
+                end if
+                if virtio_blk_io(dev, dma_paddr, 0, sector) then
+                    mut i: u64 = 0
+                    while i < n do
+                        write_u8(payload_base + i, read_u8(blk_dma_vaddr + 0x400 + i))
+                        i = i + 1
+                    end while
+                    rep_status = status_ok
+                    rep_mr1 = n
+                    rep_len = 4 + ((n + 7) / 8)
+                else
+                    rep_status = 5 -- ERR_IO
+                end if
+            end if
+
+            if op == op_write then
+                mut n: u64 = length
+                if n > 512 then
+                    n = 512
+                end if
+                mut i: u64 = 0
+                while i < 512 do
+                    if i < n then
+                        write_u8(blk_dma_vaddr + 0x400 + i, read_u8(payload_base + i))
+                    else
+                        write_u8(blk_dma_vaddr + 0x400 + i, u8(0))
+                    end if
+                    i = i + 1
+                end while
+                if virtio_blk_io(dev, dma_paddr, 1, sector) then
+                    rep_status = status_ok
+                    rep_mr1 = n
+                else
+                    rep_status = 5 -- ERR_IO
+                end if
+            end if
+
+            if op == op_stat then
+                rep_status = status_ok
+                rep_mr1 = 3 -- device
+            end if
+        else
+            rep_status = 5 -- ERR_IO (no virtio-blk device attached)
+        end if
+
+        rep_tag := msg_info_new(0, 0, 0, rep_len)
+        sel4_syscall_raw(sys_reply_recv, 1, rep_tag, rep_status, rep_mr1, 0, 0, scratch)
+    end while
+end blkd_entry
+
+get_blkd_addr: () -> (fn_addr: u64) =
+    fn_addr = assembler.block(
+        "adrp {r}, blkd_entry\nadd {r}, {r}, :lo12:blkd_entry",
+        out r: u64 at general
+    )
+end get_blkd_addr
+
+-- Map N consecutive 4 KiB device MMIO frames starting at target_paddr into dst_vaddr
+map_device_range: (st: u64, bi: u64, target_paddr: u64, num_pages: u64, dst_vaddr: u64) -> (ok: bool) =
+    ipc_buf := read_u64(st + 0)
+    ut_start := read_u64(bi + 0x98)
+    ut_end := read_u64(bi + 0xA0)
+    ut_count := ut_end - ut_start
+    ut_list_base := bi + 0xA8
+    ok = false
+
+    mut i: u64 = 0
+    while i < ut_count do
+        desc := ut_list_base + (i * 16)
+        paddr := read_u64(desc)
+        size_bits := u64(read_u8(desc + 8))
+        is_device := read_u8(desc + 9)
+        size := u64(1) << size_bits
+        if is_device <> 0 and target_paddr >= paddr and (target_paddr + (num_pages * 4096)) <= (paddr + size) then
+            ut_cap := ut_start + i
+            mut cur := paddr
+            while cur < target_paddr do
+                skip := alloc_slot(st)
+                _ = sel4_untyped_retype(ipc_buf, ut_cap, obj_small_page, 12, cap_init_cnode, 0, 0, skip, 1)
+                cur = cur + 4096
+            end while
+            mut p: u64 = 0
+            while p < num_pages do
+                frame := alloc_slot(st)
+                _ = sel4_untyped_retype(ipc_buf, ut_cap, obj_small_page, 12, cap_init_cnode, 0, 0, frame, 1)
+                _ = map_page_attr(st, cap_init_vspace, frame, dst_vaddr + (p * 4096), rights_rw, vm_attr_device)
+                p = p + 1
+            end while
+            ok = true
+            return
+        end if
+        i = i + 1
+    end while
+end map_device_range
+
+-- Allocate a 4 KiB RAM DMA frame from a dedicated small RAM untyped so its exact paddr is known
+alloc_dma_page: (st: u64, bi: u64, dst_vaddr: u64) -> (dma_paddr: u64) =
+    ipc_buf := read_u64(st + 0)
+    main_ut := read_u64(st + 24)
+    ut_start := read_u64(bi + 0x98)
+    ut_end := read_u64(bi + 0xA0)
+    ut_count := ut_end - ut_start
+    ut_list_base := bi + 0xA8
+    dma_paddr = 0
+
+    mut i: u64 = 0
+    while i < ut_count do
+        ut_cap := ut_start + i
+        desc := ut_list_base + (i * 16)
+        paddr := read_u64(desc)
+        size_bits := u64(read_u8(desc + 8))
+        is_device := read_u8(desc + 9)
+        if is_device == 0 and ut_cap <> main_ut and size_bits >= 12 then
+            frame := alloc_slot(st)
+            err := sel4_untyped_retype(ipc_buf, ut_cap, obj_small_page, 12, cap_init_cnode, 0, 0, frame, 1)
+            if err == sel4_no_error then
+                _ = map_page_attr(st, cap_init_vspace, frame, dst_vaddr, rights_rw, vm_attr_device)
+                dma_paddr = paddr
+                return
+            end if
+        end if
+        i = i + 1
+    end while
+end alloc_dma_page
+
+-- ============================================================================
 -- Phase 2d: Per-Process VSpace & Pure-Landin ELF64 Loader
 -- ============================================================================
 
@@ -861,6 +1263,13 @@ get_hello_elf_start: () -> (fn_addr: u64) =
         out r: u64 at general
     )
 end get_hello_elf_start
+
+get_edit_elf_start: () -> (fn_addr: u64) =
+    fn_addr = assembler.block(
+        "adrp {r}, _binary_edit_elf_start\nadd {r}, {r}, :lo12:_binary_edit_elf_start",
+        out r: u64 at general
+    )
+end get_edit_elf_start
 
 -- Spawn an ELF64 binary into a fresh VSpace, constructing its attenuated CSpace
 -- directly from its embedded .signet.caps (PT_SIGNET_CAPS) manifest!
@@ -927,6 +1336,11 @@ spawn_elf_manifest: (st: u64, elf_base: u64, uart_ep: u64, vfs_ep: u64, done_ep:
                             eff_rights := req_rights & allowed_vfs_rights
                             if eff_rights <> 0 then
                                 _ = sel4_cnode_mint(ipc_buf, cnode_cap, cslot, cnode_bits, cap_init_cnode, vfs_ep, 64, rights_all, eff_rights)
+                                if eff_rights == 1 then
+                                    console_write(ipc_buf, uart_ep, "[signet] policy attenuated VFS cap -> RO (badge=1)\n")
+                                else
+                                    console_write(ipc_buf, uart_ep, "[signet] granted VFS cap -> RW (badge=3)\n")
+                                end if
                             end if
                         end if
                         if cap_id == cap_id_done and done_ep <> 0 then
@@ -1307,6 +1721,17 @@ public root_main: (bi: u64) -> none =
             -- Talk to uartd using our 8-op Capability Protocol (OP_WRITE)!
             console_write(ipc_buf, uart_ep, "[uartd] PL011 MMIO driver online.\n")
 
+            -- 7b. Map virtio-mmio (0x0A000000..0x0A003FFF) + DMA page and spawn isolated blkd
+            blk_ep := alloc_object(st, obj_endpoint, 4)
+            if map_device_range(st, bi, virtio_paddr, 4, virtio_vaddr) then
+                dma_p := alloc_dma_page(st, bi, blk_dma_vaddr)
+                write_u64(blk_dma_vaddr + 0xF00, dma_p)
+                blk_cnode := alloc_object(st, obj_cnode, 4)
+                _ = sel4_cnode_mint(ipc_buf, blk_cnode, 1, 4, cap_init_cnode, blk_ep, 64, rights_all, 0)
+                _ = spawn_child(st, get_blkd_addr(), blk_cnode, 4)
+                console_write(ipc_buf, uart_ep, "[blkd] isolated virtio-blk driver online.\n")
+            end if
+
             -- 8. Map 16 KiB VFS backing store and spawn isolated vfsd
             mut p: u64 = 0
             while p < 4 do
@@ -1325,13 +1750,14 @@ public root_main: (bi: u64) -> none =
             sel4_syscall_raw(sys_recv, elf_done_ep, 0, 0, 0, 0, 0, scratch)
 
             -- 10. Create procmgr_ep and spawn interactive Signet Shell:
-            --     slot 1 = uart_ep, slot 2 = vfs(RW), slot 3 = vfs(RO), slot 4 = procmgr_ep
+            --     slot 1 = uart, slot 2 = vfs(RW), slot 3 = vfs(RO), slot 4 = procmgr, slot 5 = blk
             procmgr_ep := alloc_object(st, obj_endpoint, 4)
             shell_cnode := alloc_object(st, obj_cnode, 4)
             _ = sel4_cnode_mint(ipc_buf, shell_cnode, 1, 4, cap_init_cnode, uart_ep, 64, rights_all, 0)
             _ = sel4_cnode_mint(ipc_buf, shell_cnode, 2, 4, cap_init_cnode, vfs_ep, 64, rights_all, 3)
             _ = sel4_cnode_mint(ipc_buf, shell_cnode, 3, 4, cap_init_cnode, vfs_ep, 64, rights_all, 1)
             _ = sel4_cnode_mint(ipc_buf, shell_cnode, 4, 4, cap_init_cnode, procmgr_ep, 64, rights_all, 0)
+            _ = sel4_cnode_mint(ipc_buf, shell_cnode, 5, 4, cap_init_cnode, blk_ep, 64, rights_all, 0)
             _ = spawn_child(st, get_shell_addr(), shell_cnode, 4)
 
             -- 11. Root task becomes procmgr: serve OP_SPAWN from shell!
@@ -1339,12 +1765,21 @@ public root_main: (bi: u64) -> none =
             while true do
                 sel4_syscall_raw(sys_recv, procmgr_ep, 0, 0, 0, 0, 0, scratch)
                 op := read_u64(scratch + 16)
+                app_id := read_u64(scratch + 24)
+                vfs_policy := read_u64(scratch + 32)
                 _ = sel4_cnode_save_caller(ipc_buf, cap_init_cnode, reply_slot, 64)
                 mut rep_st: u64 = status_invalid_op
                 if op == op_spawn then
-                    _ = spawn_elf_manifest(st, get_hello_elf_start(), uart_ep, vfs_ep, elf_done_ep, 1)
-                    sel4_syscall_raw(sys_recv, elf_done_ep, 0, 0, 0, 0, 0, scratch)
-                    rep_st = status_ok
+                    if app_id == 1 then
+                        _ = spawn_elf_manifest(st, get_hello_elf_start(), uart_ep, vfs_ep, elf_done_ep, vfs_policy)
+                        sel4_syscall_raw(sys_recv, elf_done_ep, 0, 0, 0, 0, 0, scratch)
+                        rep_st = status_ok
+                    end if
+                    if app_id == 2 then
+                        _ = spawn_elf_manifest(st, get_edit_elf_start(), uart_ep, vfs_ep, elf_done_ep, vfs_policy)
+                        sel4_syscall_raw(sys_recv, elf_done_ep, 0, 0, 0, 0, 0, scratch)
+                        rep_st = status_ok
+                    end if
                 end if
                 rep_tag := msg_info_new(0, 0, 0, 1)
                 sel4_syscall_raw(sys_send, reply_slot, rep_tag, rep_st, 0, 0, 0, scratch)
