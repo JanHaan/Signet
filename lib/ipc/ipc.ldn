@@ -64,6 +64,9 @@ public op_gc: u64 = 15
 --- Remove a file (`mr2 = 0`) or empty directory (`mr2 = 1`) from `gefs` (`REMOVE`).
 public op_remove: u64 = 20
 
+--- Doorbell to drain batched `sring` SQEs on a shared-memory driver VMO (`SRING_KICK`).
+public op_sring_kick: u64 = 21
+
 -- ============================================================================
 -- procmgr Extension Opcodes & Built-In App IDs
 -- ============================================================================

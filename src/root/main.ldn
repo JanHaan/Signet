@@ -24,6 +24,8 @@ virtio_vaddr: u64 = 0x31000000
 virtio_pages: u64 = 4
 dma_vaddr: u64 = 0x32000000
 dma_off_paddr: u64 = 0xF00
+blk_sring_vaddr: u64 = 0x33000000
+blk_sring_pages: u64 = 3 -- 4 KiB sring control + 8 KiB shared data arena (16 x 512 B)
 
 vfs_vaddr: u64 = 0x40000000
 vfs_pages: u64 = 8 -- 32 KiB for gefs CoW B-tree cache & metadata
@@ -660,14 +662,30 @@ public root_main: (bi: u64) -> none =
     end if
 
     -- 2. Boot standalone `blkd.elf` and `ninepd.elf`
+    --    Allocate 3 shared pages (12 KiB) for the `vfsd <-> blkd` zero-copy `sring` VMO
+    sring_caps_buf := ipc_buf + 0xBC0
+    mut spg: u64 = 0
+    while spg < blk_sring_pages do
+        sf := alloc_object(st, sel4.obj_small_page, sel4.obj_small_page_bits)
+        zero_frame(st, sf)
+        sel4.write_u64(sring_caps_buf + (spg * 8), sf)
+        spg = spg + 1
+    end while
+
     virtio_caps_buf := ipc_buf + 0xB40
     if retype_device_frames(st, bi, virtio_paddr, virtio_pages, virtio_caps_buf) then
         t_blk := load_elf_manifest(st, blkd_elf, blk_ep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
         blk_vs := sel4.read_u64(st + st_last_vspace)
         map_device_copies_to_vspace(st, blk_vs, virtio_caps_buf, virtio_pages, virtio_vaddr)
         _ = alloc_dma_for_vspace(st, bi, blk_vs)
+        spg = 0
+        while spg < blk_sring_pages do
+            sf := sel4.read_u64(sring_caps_buf + (spg * 8))
+            check_err("map_blk_sring", map_page(st, blk_vs, sf, blk_sring_vaddr + (spg * sel4.page_size), sel4.rights_rw))
+            spg = spg + 1
+        end while
         check_err("resume_blkd", sel4.tcb_resume(ipc_buf, t_blk))
-        ipc.console_write(ipc_buf, uart_ep, "[blkd.elf] isolated virtio-blk driver online.\n")
+        ipc.console_write(ipc_buf, uart_ep, "[blkd.elf] isolated virtio-blk + sring driver online.\n")
 
         t_9p := load_elf_manifest(st, ninepd_elf, ninep_ep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
         ninep_vs := sel4.read_u64(st + st_last_vspace)
@@ -677,7 +695,7 @@ public root_main: (bi: u64) -> none =
         ipc.console_write(ipc_buf, uart_ep, "[9pd.elf] isolated virtio-9p driver (/host) online.\n")
     end if
 
-    -- 3. Boot standalone `vfsd.elf` (`gefs`-style CoW B-tree + `Kxattr` + `Ksnap`)
+    -- 3. Boot standalone `vfsd.elf` (`gefs`-style CoW B-tree + `Kxattr` + `Ksnap` + `sring`)
     t_vfs := load_elf_manifest(st, vfsd_elf, vfs_ep, 0, 0, 0, 0, blk_ep, 0, 0, 0, 0, 0, false)
     vfs_vs := sel4.read_u64(st + st_last_vspace)
     mut p: u64 = 0
@@ -686,6 +704,14 @@ public root_main: (bi: u64) -> none =
         zero_frame(st, vf)
         check_err("map_vfs_drv", map_page(st, vfs_vs, vf, vfs_vaddr + (p * sel4.page_size), sel4.rights_rw))
         p = p + 1
+    end while
+    spg = 0
+    while spg < blk_sring_pages do
+        sf := sel4.read_u64(sring_caps_buf + (spg * 8))
+        sf_copy := alloc_slot(st)
+        check_err("copy_vfs_sring", sel4.cnode_copy(ipc_buf, sel4.cap_init_cnode, sf_copy, sel4.cspace_depth_root, sel4.cap_init_cnode, sf, sel4.cspace_depth_root, sel4.rights_rw))
+        check_err("map_vfs_sring", map_page(st, vfs_vs, sf_copy, blk_sring_vaddr + (spg * sel4.page_size), sel4.rights_rw))
+        spg = spg + 1
     end while
     check_err("resume_vfsd", sel4.tcb_resume(ipc_buf, t_vfs))
     ipc.console_write(ipc_buf, uart_ep, "[vfsd.elf] isolated gefs CoW B-tree + Kxattr VFS online.\n")

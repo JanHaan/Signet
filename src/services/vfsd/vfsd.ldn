@@ -22,7 +22,10 @@
 --      +0x5000..+0x5FFF : Mark-and-sweep live-block bitmap (256 B) + GC state + write staging
 import signet/lib/sel4
 import signet/lib/ipc
+import signet/lib/sring
 
+sring_vaddr: u64 = 0x33000000
+sring_data_vaddr: u64 = 0x33001000 -- 8 KiB shared zero-copy data buffer (16 x 512 B)
 vfs_vaddr: u64 = 0x40000000
 tree_vaddr: u64 = 0x40000000
 stage_vaddr: u64 = 0x40002000
@@ -98,34 +101,106 @@ fnv1a_64: (addr_val: u64, length: u64) -> (hash: u64) =
     end while
 end fnv1a_64
 
-blk_read: (ipc_buf: u64, sector: u64, dst: u64) -> (ok: bool) =
+-- Batched shared-memory `sring` block read: queues `count` (<= 16) SQEs and rings
+-- `op_sring_kick` ONCE to read up to 8 KiB (an entire CoW B-tree root!) in 1 IPC!
+blk_read_batch: (ipc_buf: u64, start_sec: u64, count: u64, dst: u64) -> (ok: bool) =
+    if count == 0 or count > 16 then
+        ok = false
+        return
+    end if
+    mut i: u64 = 0
+    while i < count do
+        if not sring.sq_push(sring_vaddr, ipc.op_read, start_sec + i, i * blk_size, blk_size, i) then
+            ok = false
+            return
+        end if
+        i = i + 1
+    end while
     scratch := ipc_buf + sel4.ipc_scratch_offset
-    payload := ipc_buf + ipc.payload_offset
-    tag := sel4.msg_info_new(0, 0, 0, 3)
-    sel4.syscall_raw(sel4.sys_call, cap_blk, tag, ipc.op_read, sector, blk_size, 0, scratch)
-    if sel4.read_u64(scratch + 16) == ipc.status_ok then
-        mut i: u64 = 0
-        while i < blk_size do
-            sel4.write_u8(dst + i, sel4.read_u8(payload + i))
-            i = i + 1
+    tag := sel4.msg_info_new(0, 0, 0, 2)
+    sel4.syscall_raw(sel4.sys_call, cap_blk, tag, ipc.op_sring_kick, count, 0, 0, scratch)
+    if sel4.read_u64(scratch + 16) <> ipc.status_ok then
+        ok = false
+        return
+    end if
+    mut all_ok := true
+    mut got: u64 = 0
+    while sring.cq_has_work(sring_vaddr) do
+        cqe := sring.cq_peek(sring_vaddr)
+        if sel4.read_u32(cqe + 0) <> ipc.status_ok then
+            all_ok = false
+        end if
+        sring.cq_consume(sring_vaddr)
+        got = got + 1
+    end while
+    if all_ok and got == count then
+        total := count * blk_size
+        mut b: u64 = 0
+        while b < total do
+            sel4.write_u64(dst + b, sel4.read_u64(sring_data_vaddr + b))
+            b = b + 8
         end while
+        sel4.write_u64(gc_state_vaddr + 32, sel4.read_u64(gc_state_vaddr + 32) + 1)
+        sel4.write_u64(gc_state_vaddr + 40, sel4.read_u64(gc_state_vaddr + 40) + count)
         ok = true
     else
         ok = false
     end if
+end blk_read_batch
+
+-- Batched shared-memory `sring` block write: stages `count` (<= 16) sectors into the
+-- shared VMO, queues `count` SQEs, and rings `op_sring_kick` ONCE!
+blk_write_batch: (ipc_buf: u64, start_sec: u64, count: u64, src: u64) -> (ok: bool) =
+    if count == 0 or count > 16 then
+        ok = false
+        return
+    end if
+    total := count * blk_size
+    mut b: u64 = 0
+    while b < total do
+        sel4.write_u64(sring_data_vaddr + b, sel4.read_u64(src + b))
+        b = b + 8
+    end while
+    mut i: u64 = 0
+    while i < count do
+        if not sring.sq_push(sring_vaddr, ipc.op_write, start_sec + i, i * blk_size, blk_size, i) then
+            ok = false
+            return
+        end if
+        i = i + 1
+    end while
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    tag := sel4.msg_info_new(0, 0, 0, 2)
+    sel4.syscall_raw(sel4.sys_call, cap_blk, tag, ipc.op_sring_kick, count, 0, 0, scratch)
+    if sel4.read_u64(scratch + 16) <> ipc.status_ok then
+        ok = false
+        return
+    end if
+    mut all_ok := true
+    mut got: u64 = 0
+    while sring.cq_has_work(sring_vaddr) do
+        cqe := sring.cq_peek(sring_vaddr)
+        if sel4.read_u32(cqe + 0) <> ipc.status_ok then
+            all_ok = false
+        end if
+        sring.cq_consume(sring_vaddr)
+        got = got + 1
+    end while
+    if all_ok and got == count then
+        sel4.write_u64(gc_state_vaddr + 32, sel4.read_u64(gc_state_vaddr + 32) + 1)
+        sel4.write_u64(gc_state_vaddr + 40, sel4.read_u64(gc_state_vaddr + 40) + count)
+        ok = true
+    else
+        ok = false
+    end if
+end blk_write_batch
+
+blk_read: (ipc_buf: u64, sector: u64, dst: u64) -> (ok: bool) =
+    ok = blk_read_batch(ipc_buf, sector, 1, dst)
 end blk_read
 
 blk_write: (ipc_buf: u64, sector: u64, src: u64) -> (ok: bool) =
-    scratch := ipc_buf + sel4.ipc_scratch_offset
-    payload := ipc_buf + ipc.payload_offset
-    mut i: u64 = 0
-    while i < blk_size do
-        sel4.write_u8(payload + i, sel4.read_u8(src + i))
-        i = i + 1
-    end while
-    tag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(blk_size))
-    sel4.syscall_raw(sel4.sys_call, cap_blk, tag, ipc.op_write, sector, blk_size, 0, scratch)
-    ok = sel4.read_u64(scratch + 16) == ipc.status_ok
+    ok = blk_write_batch(ipc_buf, sector, 1, src)
 end blk_write
 
 sb_is_valid: (sb_addr: u64) -> (valid: bool) =
@@ -242,11 +317,7 @@ gefs_rebuild_bitmap: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (reclaimed:
             if sroot >= 2 then
                 bmp_mark_range(sroot, gefs_tree_blocks)
                 if disk_ok then
-                    mut b: u64 = 0
-                    while b < gefs_tree_blocks do
-                        _ = blk_read(ipc_buf, sroot + b, snap_tree_vaddr + (b * blk_size))
-                        b = b + 1
-                    end while
+                    _ = blk_read_batch(ipc_buf, sroot, gefs_tree_blocks, snap_tree_vaddr)
                     mut j: u64 = 0
                     while j < max_kv_entries do
                         se := snap_tree_vaddr + (j * kv_stride)
@@ -292,14 +363,10 @@ gefs_commit: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (ok: bool) =
         ok = false
         return
     end if
-    mut b: u64 = 0
-    while b < gefs_tree_blocks do
-        if not blk_write(ipc_buf, alloc_blk + b, tree_vaddr + (b * blk_size)) then
-            ok = false
-            return
-        end if
-        b = b + 1
-    end while
+    if not blk_write_batch(ipc_buf, alloc_blk, gefs_tree_blocks, tree_vaddr) then
+        ok = false
+        return
+    end if
     sel4.write_u64(sb_state + 0, gefs_magic)
     sel4.write_u64(sb_state + 8, gen)
     sel4.write_u64(sb_state + 16, alloc_blk)
@@ -317,7 +384,7 @@ gefs_flush_extent_cow: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (data_blk
         return
     end if
     if disk_ok then
-        if not blk_write(ipc_buf, blk, data_vaddr) or not blk_write(ipc_buf, blk + 1, data_vaddr + blk_size) then
+        if not blk_write_batch(ipc_buf, blk, 2, data_vaddr) then
             data_blk = 0
             return
         end if
@@ -520,7 +587,7 @@ read_file_chunk: (ipc_buf: u64, tree_base: u64, file_qid: u64, total_size: u64, 
             de := tree_base + (didx * kv_stride)
             dblk := sel4.read_u64(de + kv_aux1)
             dhash := sel4.read_u64(de + kv_aux2)
-            if not blk_read(ipc_buf, dblk, data_vaddr) or not blk_read(ipc_buf, dblk + 1, data_vaddr + blk_size) then
+            if not blk_read_batch(ipc_buf, dblk, 2, data_vaddr) then
                 out_len = 0xFFFFFFFFFFFFFFFF
                 return
             end if
@@ -577,8 +644,7 @@ write_file_chunk: (ipc_buf: u64, sb_state: u64, file_qid: u64, offset: u64, src:
         if didx < max_kv_entries and (boff > 0 or chunk < extent_size) then
             old_blk := sel4.read_u64(tree_vaddr + (didx * kv_stride) + kv_aux1)
             if disk_ok then
-                _ = blk_read(ipc_buf, old_blk, data_vaddr)
-                _ = blk_read(ipc_buf, old_blk + 1, data_vaddr + blk_size)
+                _ = blk_read_batch(ipc_buf, old_blk, 2, data_vaddr)
             end if
         end if
         mut k: u64 = 0
@@ -714,11 +780,7 @@ public app_main: (ipc_buf: u64) -> none =
                 i = i + 1
             end while
             root_blk := sel4.read_u64(sb_state + 16)
-            mut b: u64 = 0
-            while b < gefs_tree_blocks do
-                _ = blk_read(ipc_buf, root_blk + b, tree_vaddr + (b * blk_size))
-                b = b + 1
-            end while
+            _ = blk_read_batch(ipc_buf, root_blk, gefs_tree_blocks, tree_vaddr)
             mounted = true
         end if
     end if
@@ -1173,14 +1235,7 @@ public app_main: (ipc_buf: u64) -> none =
                             sel4.write_u8(fname_tmp + i, sel4.read_u8(payload + slen + i))
                             i = i + 1
                         end while
-                        mut read_ok := true
-                        mut b: u64 = 0
-                        while b < gefs_tree_blocks do
-                            if not blk_read(ipc_buf, sroot + b, snap_tree_vaddr + (b * blk_size)) then
-                                read_ok = false
-                            end if
-                            b = b + 1
-                        end while
+                        read_ok := blk_read_batch(ipc_buf, sroot, gefs_tree_blocks, snap_tree_vaddr)
                         if read_ok then
                             fidx := resolve_path_in(snap_tree_vaddr, fname_tmp, flen)
                             if fidx < max_kv_entries and sel4.read_u64(snap_tree_vaddr + (fidx * kv_stride) + kv_aux2) == kind_file then
@@ -1226,14 +1281,7 @@ public app_main: (ipc_buf: u64) -> none =
                     sidx := kv_find_in(tree_vaddr, ktag_snap, 0, payload, slen)
                     if sidx < max_kv_entries then
                         sroot := sel4.read_u64(tree_vaddr + (sidx * kv_stride) + kv_qid)
-                        mut read_ok := true
-                        mut b: u64 = 0
-                        while b < gefs_tree_blocks do
-                            if not blk_read(ipc_buf, sroot + b, snap_tree_vaddr + (b * blk_size)) then
-                                read_ok = false
-                            end if
-                            b = b + 1
-                        end while
+                        read_ok := blk_read_batch(ipc_buf, sroot, gefs_tree_blocks, snap_tree_vaddr)
                         if read_ok then
                             mut i: u64 = 0
                             while i < max_kv_entries do
@@ -1505,7 +1553,11 @@ public app_main: (ipc_buf: u64) -> none =
                     pos = append_dec(payload, pos, n_snap)
                     pos = append_str(payload, pos, " / ")
                     pos = append_dec(payload, pos, sel4.read_u64(gc_state_vaddr + 24))
-                    pos = append_str(payload, pos, "\n")
+                    pos = append_str(payload, pos, "\n  sring I/O:    ")
+                    pos = append_dec(payload, pos, sel4.read_u64(gc_state_vaddr + 32))
+                    pos = append_str(payload, pos, " batches (")
+                    pos = append_dec(payload, pos, sel4.read_u64(gc_state_vaddr + 40))
+                    pos = append_str(payload, pos, " sectors)\n")
                     rep_st = ipc.status_ok
                     rep_mr1 = pos
                     rep_len = ipc.inline_msg_len(pos)

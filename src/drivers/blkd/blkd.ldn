@@ -5,9 +5,13 @@
 --  (whose physical address is written at `0x32000F00` by `root` before launch).
 import signet/lib/sel4
 import signet/lib/ipc
+import signet/lib/sring
 
 virtio_vaddr: u64 = 0x31000000
 blk_dma_vaddr: u64 = 0x32000000
+sring_vaddr: u64 = 0x33000000
+sring_data_vaddr: u64 = 0x33001000 -- 8 KiB shared data buffer (16 x 512 B sectors)
+sring_data_limit: u64 = 8192
 
 virtio_num_slots: u64 = 32
 virtio_slot_stride: u64 = 0x200
@@ -218,6 +222,54 @@ public app_main: (ipc_buf: u64) -> none =
                 else
                     rep_st = ipc.status_io_err
                 end if
+            end if
+            if op == ipc.op_sring_kick then
+                -- Drain all batched SQEs from shared `sring` VMO (up to 16 sectors = 8 KiB per kick!)
+                mut completed: u64 = 0
+                while sring.sq_has_work(sring_vaddr) do
+                    sqe := sring.sq_peek(sring_vaddr)
+                    sop := sel4.read_u32(sqe + 0)
+                    ssec := sel4.read_u64(sqe + 8)
+                    sboff := sel4.read_u32(sqe + 16)
+                    slen := sel4.read_u32(sqe + 20)
+                    sudata := sel4.read_u64(sqe + 24)
+                    sring.sq_consume(sring_vaddr)
+
+                    mut cst: u64 = ipc.status_invalid_op
+                    mut clen: u64 = 0
+                    if slen <= blk_sector_size and (sboff + blk_sector_size) <= sring_data_limit then
+                        if sop == ipc.op_read then
+                            if virtio_blk_io(dev, dma_paddr, 0, ssec) then
+                                mut i: u64 = 0
+                                while i < blk_sector_size do
+                                    sel4.write_u8(sring_data_vaddr + sboff + i, sel4.read_u8(blk_dma_vaddr + dma_off_data + i))
+                                    i = i + 1
+                                end while
+                                cst = ipc.status_ok
+                                clen = blk_sector_size
+                            else
+                                cst = ipc.status_io_err
+                            end if
+                        end if
+                        if sop == ipc.op_write then
+                            mut i: u64 = 0
+                            while i < blk_sector_size do
+                                sel4.write_u8(blk_dma_vaddr + dma_off_data + i, sel4.read_u8(sring_data_vaddr + sboff + i))
+                                i = i + 1
+                            end while
+                            if virtio_blk_io(dev, dma_paddr, 1, ssec) then
+                                cst = ipc.status_ok
+                                clen = blk_sector_size
+                            else
+                                cst = ipc.status_io_err
+                            end if
+                        end if
+                    end if
+                    _ = sring.cq_push(sring_vaddr, cst, clen, sudata)
+                    completed = completed + 1
+                end while
+                rep_st = ipc.status_ok
+                rep_mr1 = completed
             end if
             if op == ipc.op_stat then
                 rep_st = ipc.status_ok
