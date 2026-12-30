@@ -1,11 +1,14 @@
---  Signet Minimal Trusted Core: Bootstrap & `procmgr` (`src/root/main.ldn`).
+--  Signet Minimal Trusted Core: Bootstrap & Non-Blocking `procmgr` (`src/root/main.ldn`).
 --
 --  Zero drivers, zero filesystems, and zero shell logic live in `root`.
---  Every hardware driver (`uartd.elf`, `blkd.elf`, `ninepd.elf`), OS service
---  (`vfsd.elf`), and userland app (`shell.elf`, `edit.elf`, `hello.elf`) is
---  loaded from the embedded USTAR `initrd.tar` into its own isolated ARMv8
---  VSpace (strict W^X + I-cache unification) and `.signet.caps` attenuated
---  CSpace.
+--  Features:
+--    - Full TCB isolation: all 7 ELF64 binaries (`uartd`, `blkd`, `ninepd`,
+--      `vfsd`, `shell`, `edit`, `hello`) run in isolated W^X VSpaces.
+--    - Per-process 256 KiB seL4 Untyped Slabs: `reap_proc` revokes a child's
+--      entire untyped slab in ONE `CNodeRevoke`, reclaiming 100% of physical
+--      RAM (TCB, CNode, VSpace, PageTables, and 4 KiB frames — zero leak!).
+--    - Non-blocking `OP_SPAWN` + `OP_WAIT` + live `OP_PS` + dynamic `OP_CAPS`
+--      multiplexed over a single badged `procmgr_ep` event loop!
 import signet/lib/sel4
 import signet/lib/ipc
 import signet/lib/tar
@@ -23,40 +26,75 @@ dma_vaddr: u64 = 0x32000000
 dma_off_paddr: u64 = 0xF00
 
 vfs_vaddr: u64 = 0x40000000
-vfs_pages: u64 = 4
+vfs_pages: u64 = 8 -- 32 KiB for gefs CoW B-tree cache & metadata
 
 pool_vaddr: u64 = 0x48000000
+ptable_vaddr: u64 = 0x48001000
 elf_scratch_vaddr: u64 = 0x50000000
 
 child_cnode_bits: u64 = 4
 child_cap_fault: u64 = 15
-child_fault_badge: u64 = 0xBAD0
 child_ipc_vaddr_default: u64 = 0x10000000
-child_stack_vaddr_default: u64 = 0x10002000
-child_stack_top_offset: u64 = 0xFF0
+child_stack_pages: u64 = 4 -- 16 KiB stack per child (guard page below)
+child_stack_base: u64 = 0x10002000
+child_stack_top: u64 = 0x10005FF0
 
--- Allocator & reclamation state block (`st = ipc_buf + 0x900`)
+-- Badged `procmgr_ep` event tags
+badge_exit_flag: u64 = 0x1000
+badge_fault_flag: u64 = 0x8000
+badge_pid_mask: u64 = 0xFF
+
+-- Per-process untyped slab pool (8 x 256 KiB slabs)
+max_dyn_procs: u64 = 8
+slab_size_bits: u64 = 18 -- 2^18 = 256 KiB per child slab
+
+-- Allocator & procmgr state block (`st = ipc_buf + 0x900`)
 st_offset_in_ipc_page: u64 = 0x900
 st_ipc_buf: u64 = 0
 st_next_slot: u64 = 8
 st_end_slot: u64 = 16
 st_ram_untyped: u64 = 24
-st_frame_pool_cnt: u64 = 40
 st_cslot_pool_cnt: u64 = 48
 st_spawned_cnt: u64 = 56
-st_reclaimed_total: u64 = 64
-st_child_frames_len: u64 = 72
-st_child_caps_len: u64 = 80
+st_reclaimed_slabs: u64 = 64
 st_dma_used_ut: u64 = 88
 st_last_vspace: u64 = 96
 st_last_cnode: u64 = 104
+st_active_ut: u64 = 112 -- current untyped used by `alloc_object` (main ram_ut or child slab)
+st_active_pid: u64 = 120 -- 0 = core service (not tracked in slab), 1..8 = dynamic proc slot
 
--- Pool page offsets (`pool_vaddr`)
-pool_off_frames: u64 = 0x000
-pool_off_cslots: u64 = 0x400
-pool_off_child_frames: u64 = 0x800
-pool_off_child_caps: u64 = 0xC00
-pool_max_entries: u64 = 120
+-- Pool page (`pool_vaddr`, 4 KiB):
+--   +0x000..+0x3FF  global free CSlot stack (up to 120 CSlots)
+--   +0x400..+0xFFF  per-PID owned CSlot arrays (8 PIDs x 48 CSlots x 8 B = 3072 B)
+pool_off_cslots: u64 = 0x000
+pool_off_pid_cslots: u64 = 0x400
+pool_max_cslots: u64 = 120
+pid_max_cslots: u64 = 48
+
+-- Process table page (`ptable_vaddr`, 4 KiB): 8 dynamic proc entries x 64 bytes
+-- Entry layout (`ptable_vaddr + (pid - 1) * 64`):
+--   +0:  state (0=free, 1=running, 2=exited_ok, 3=faulted)
+--   +8:  app_id (1=hello, 2=edit)
+--   +16: slab_ut (256 KiB seL4_UntypedObject cap)
+--   +24: tcb_cap
+--   +32: vfs_rights (1=RO, 3=RW)
+--   +40: cslot_count (number of root CSlots owned by this PID)
+--   +48: waiter_reply_slot (saved reply cap if `OP_WAIT` is blocked, else 0)
+--   +56: seq_pid (monotonic display PID)
+proc_entry_stride: u64 = 64
+pe_state: u64 = 0
+pe_app_id: u64 = 8
+pe_slab_ut: u64 = 16
+pe_tcb: u64 = 24
+pe_vfs_rights: u64 = 32
+pe_cslot_cnt: u64 = 40
+pe_waiter_slot: u64 = 48
+pe_seq_pid: u64 = 56
+
+proc_state_free: u64 = 0
+proc_state_running: u64 = 1
+proc_state_exited: u64 = 2
+proc_state_faulted: u64 = 3
 
 -- ELF64 header & program header offsets
 elf_magic_le: u64 = 0x464C457F
@@ -85,7 +123,7 @@ bi_untyped_desc_size: u64 = 16
 ascii_zero: u8 = 48
 
 -- ============================================================================
--- Allocators, Reclamation & Page-Table Helpers
+-- Allocators, Per-Process Untyped Slabs & Page-Table Helpers
 -- ============================================================================
 
 check_err: (ctx: []u8, err: u64) -> none =
@@ -98,21 +136,37 @@ check_err: (ctx: []u8, err: u64) -> none =
     end if
 end check_err
 
+proc_entry: (pid_slot: u64) -> (addr_val: u64) =
+    addr_val = ptable_vaddr + ((pid_slot - 1) * proc_entry_stride)
+end proc_entry
+
 alloc_slot: (st: u64) -> (slot: u64) =
     cp_cnt := sel4.read_u64(st + st_cslot_pool_cnt)
     if cp_cnt > 0 then
         new_cnt := cp_cnt - 1
         sel4.write_u64(st + st_cslot_pool_cnt, new_cnt)
         slot = sel4.read_u64(pool_vaddr + pool_off_cslots + (new_cnt * 8))
-        return
+    else
+        slot = sel4.read_u64(st + st_next_slot)
+        sel4.write_u64(st + st_next_slot, slot + 1)
     end if
-    slot = sel4.read_u64(st + st_next_slot)
-    sel4.write_u64(st + st_next_slot, slot + 1)
+
+    -- If allocating on behalf of a dynamic slab child, record CSlot for automatic recycle on reap
+    apid := sel4.read_u64(st + st_active_pid)
+    if apid > 0 and apid <= max_dyn_procs then
+        pe := proc_entry(apid)
+        cnt := sel4.read_u64(pe + pe_cslot_cnt)
+        if cnt < pid_max_cslots then
+            arr := pool_vaddr + pool_off_pid_cslots + ((apid - 1) * pid_max_cslots * 8)
+            sel4.write_u64(arr + (cnt * 8), slot)
+            sel4.write_u64(pe + pe_cslot_cnt, cnt + 1)
+        end if
+    end if
 end alloc_slot
 
 free_slot: (st: u64, slot: u64) -> none =
     cp_cnt := sel4.read_u64(st + st_cslot_pool_cnt)
-    if cp_cnt < pool_max_entries then
+    if cp_cnt < pool_max_cslots then
         sel4.write_u64(pool_vaddr + pool_off_cslots + (cp_cnt * 8), slot)
         sel4.write_u64(st + st_cslot_pool_cnt, cp_cnt + 1)
     end if
@@ -120,76 +174,43 @@ end free_slot
 
 alloc_object: (st: u64, obj_type: u64, size_bits: u64) -> (cap: u64) =
     ipc_buf := sel4.read_u64(st + st_ipc_buf)
-    ut := sel4.read_u64(st + st_ram_untyped)
+    ut := sel4.read_u64(st + st_active_ut)
     cap = alloc_slot(st)
     check_err("untyped_retype", sel4.untyped_retype(ipc_buf, ut, obj_type, size_bits, sel4.cap_init_cnode, 0, 0, cap, 1))
 end alloc_object
 
-alloc_frame_reusable: (st: u64, track: bool) -> (frame: u64) =
-    fp_cnt := sel4.read_u64(st + st_frame_pool_cnt)
-    if fp_cnt > 0 then
-        new_cnt := fp_cnt - 1
-        sel4.write_u64(st + st_frame_pool_cnt, new_cnt)
-        frame = sel4.read_u64(pool_vaddr + pool_off_frames + (new_cnt * 8))
-    else
-        frame = alloc_object(st, sel4.obj_small_page, sel4.obj_small_page_bits)
-    end if
-    if track then
-        fl := sel4.read_u64(st + st_child_frames_len)
-        if fl < pool_max_entries then
-            sel4.write_u64(pool_vaddr + pool_off_child_frames + (fl * 8), frame)
-            sel4.write_u64(st + st_child_frames_len, fl + 1)
-        end if
-    end if
-end alloc_frame_reusable
-
-track_child_cap: (st: u64, cap: u64) -> none =
-    cl := sel4.read_u64(st + st_child_caps_len)
-    if cl < pool_max_entries then
-        sel4.write_u64(pool_vaddr + pool_off_child_caps + (cl * 8), cap)
-        sel4.write_u64(st + st_child_caps_len, cl + 1)
-    end if
-end track_child_cap
-
-reap_child: (st: u64, tcb_cap: u64) -> none =
+-- Reclaim 100% of a child process's physical memory & CSlots in ONE `CNodeRevoke`
+-- on its dedicated 256 KiB untyped slab!
+reap_proc: (st: u64, pid_slot: u64) -> none =
     ipc_buf := sel4.read_u64(st + st_ipc_buf)
-    check_err("reap_suspend", sel4.tcb_suspend(ipc_buf, tcb_cap))
+    pe := proc_entry(pid_slot)
+    tcb := sel4.read_u64(pe + pe_tcb)
+    slab := sel4.read_u64(pe + pe_slab_ut)
+    if tcb <> 0 then
+        check_err("reap_suspend", sel4.tcb_suspend(ipc_buf, tcb))
+    end if
+    -- Single seL4 syscall destroys TCB, CNode, VSpace, PageTables, and ALL frames
+    -- derived from `slab`, resetting `slab` to 100% free physical RAM!
+    check_err("reap_revoke_slab", sel4.cnode_revoke(ipc_buf, sel4.cap_init_cnode, slab, sel4.cspace_depth_root))
 
-    fl := sel4.read_u64(st + st_child_frames_len)
+    cnt := sel4.read_u64(pe + pe_cslot_cnt)
+    arr := pool_vaddr + pool_off_pid_cslots + ((pid_slot - 1) * pid_max_cslots * 8)
     mut i: u64 = 0
-    while i < fl do
-        frame := sel4.read_u64(pool_vaddr + pool_off_child_frames + (i * 8))
-        check_err("reap_unmap", sel4.arm_page_unmap(ipc_buf, frame))
-        fp_cnt := sel4.read_u64(st + st_frame_pool_cnt)
-        if fp_cnt < pool_max_entries then
-            sel4.write_u64(pool_vaddr + pool_off_frames + (fp_cnt * 8), frame)
-            sel4.write_u64(st + st_frame_pool_cnt, fp_cnt + 1)
-            sel4.write_u64(st + st_reclaimed_total, sel4.read_u64(st + st_reclaimed_total) + 1)
-        end if
+    while i < cnt do
+        free_slot(st, sel4.read_u64(arr + (i * 8)))
         i = i + 1
     end while
-    sel4.write_u64(st + st_child_frames_len, 0)
+    sel4.write_u64(pe + pe_cslot_cnt, 0)
+    sel4.write_u64(pe + pe_tcb, 0)
+    sel4.write_u64(st + st_reclaimed_slabs, sel4.read_u64(st + st_reclaimed_slabs) + 1)
+end reap_proc
 
-    cl := sel4.read_u64(st + st_child_caps_len)
-    i = 0
-    while i < cl do
-        cap := sel4.read_u64(pool_vaddr + pool_off_child_caps + (i * 8))
-        check_err("reap_delete", sel4.cnode_delete(ipc_buf, sel4.cap_init_cnode, cap, sel4.cspace_depth_root))
-        free_slot(st, cap)
-        i = i + 1
-    end while
-    sel4.write_u64(st + st_child_caps_len, 0)
-end reap_child
-
-map_page_tracked: (st: u64, vspace: u64, frame: u64, vaddr: u64, rights: u64, attr: u64, track_pt: bool) -> (err: u64) =
+map_page_attr: (st: u64, vspace: u64, frame: u64, vaddr: u64, rights: u64, attr: u64) -> (err: u64) =
     ipc_buf := sel4.read_u64(st + st_ipc_buf)
     err = sel4.arm_page_map(ipc_buf, frame, vspace, vaddr, rights, attr)
     mut tries: u64 = 0
     while err == sel4.failed_lookup and tries < 4 do
         pt := alloc_object(st, sel4.obj_page_table, sel4.obj_small_page_bits)
-        if track_pt then
-            track_child_cap(st, pt)
-        end if
         pt_err := sel4.arm_page_table_map(ipc_buf, pt, vspace, vaddr)
         if pt_err <> sel4.no_error then
             err = pt_err
@@ -198,14 +219,19 @@ map_page_tracked: (st: u64, vspace: u64, frame: u64, vaddr: u64, rights: u64, at
         err = sel4.arm_page_map(ipc_buf, frame, vspace, vaddr, rights, attr)
         tries = tries + 1
     end while
-end map_page_tracked
+end map_page_attr
 
 map_page: (st: u64, vspace: u64, frame: u64, vaddr: u64, rights: u64) -> (err: u64) =
-    err = map_page_tracked(st, vspace, frame, vaddr, rights, sel4.vm_attr_rw_xn, false)
+    err = map_page_attr(st, vspace, frame, vaddr, rights, sel4.vm_attr_rw_xn)
 end map_page
 
 zero_frame: (st: u64, frame: u64) -> none =
     ipc_buf := sel4.read_u64(st + st_ipc_buf)
+    -- Map scratch in root VSpace using main ram_ut if any root PT were ever needed
+    saved_ut := sel4.read_u64(st + st_active_ut)
+    saved_pid := sel4.read_u64(st + st_active_pid)
+    sel4.write_u64(st + st_active_ut, sel4.read_u64(st + st_ram_untyped))
+    sel4.write_u64(st + st_active_pid, 0)
     check_err("zero_map", map_page(st, sel4.cap_init_vspace, frame, elf_scratch_vaddr, sel4.rights_rw))
     mut z: u64 = 0
     while z < sel4.page_size do
@@ -213,6 +239,8 @@ zero_frame: (st: u64, frame: u64) -> none =
         z = z + 8
     end while
     check_err("zero_unmap", sel4.arm_page_unmap(ipc_buf, frame))
+    sel4.write_u64(st + st_active_ut, saved_ut)
+    sel4.write_u64(st + st_active_pid, saved_pid)
 end zero_frame
 
 -- ============================================================================
@@ -227,20 +255,12 @@ get_initrd_end: () -> (fn_addr: u64) =
     fn_addr = assembler.block("adrp {r}, _binary_initrd_tar_end\nadd {r}, {r}, :lo12:_binary_initrd_tar_end", out r: u64 at general)
 end get_initrd_end
 
--- Load an ELF64 binary into a fresh W^X VSpace and `.signet.caps` attenuated CNode.
--- If `resume_now` is false, the TCB is left suspended and `(st_last_vspace, st_last_cnode)`
--- are populated so the caller can map device/backing frames or bind IRQs before resuming.
-load_elf_manifest: (st: u64, elf_base: u64, service_ep: u64, irq_cap: u64, uart_ep: u64, vfs_ep: u64, procmgr_ep: u64, blk_ep: u64, ninep_ep: u64, done_ep: u64, allowed_vfs_rights: u64, track_reclaim: bool, resume_now: bool) -> (tcb_cap: u64) =
+load_elf_manifest: (st: u64, elf_base: u64, service_ep: u64, irq_cap: u64, uart_ep: u64, vfs_ep: u64, procmgr_ep: u64, blk_ep: u64, ninep_ep: u64, done_ep: u64, done_badge: u64, fault_badge: u64, allowed_vfs_rights: u64, resume_now: bool) -> (tcb_cap: u64) =
     ipc_buf := sel4.read_u64(st + st_ipc_buf)
     tcb_cap = 0
     if elf_base == 0 or sel4.read_u32(elf_base) <> elf_magic_le then
         sel4.debug_print("[ERR] load_elf: invalid ELF\n")
         return
-    end if
-
-    if track_reclaim then
-        sel4.write_u64(st + st_child_frames_len, 0)
-        sel4.write_u64(st + st_child_caps_len, 0)
     end if
 
     e_entry := sel4.read_u64(elf_base + elf_off_entry)
@@ -252,10 +272,6 @@ load_elf_manifest: (st: u64, elf_base: u64, service_ep: u64, irq_cap: u64, uart_
     new_vspace := alloc_object(st, sel4.obj_vspace, sel4.obj_small_page_bits)
     sel4.write_u64(st + st_last_vspace, new_vspace)
     sel4.write_u64(st + st_last_cnode, cnode_cap)
-    if track_reclaim then
-        track_child_cap(st, cnode_cap)
-        track_child_cap(st, new_vspace)
-    end if
     check_err("asid_pool_assign", sel4.arm_asid_pool_assign(ipc_buf, sel4.cap_init_asid_pool, new_vspace))
 
     mut ph_i: u64 = 0
@@ -289,7 +305,7 @@ load_elf_manifest: (st: u64, elf_base: u64, service_ep: u64, irq_cap: u64, uart_
                             end if
                         end if
                         if cap_id == ipc.cap_id_done and done_ep <> 0 then
-                            check_err("mint_done", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, done_ep, sel4.cspace_depth_root, sel4.rights_write, 0))
+                            check_err("mint_done", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, done_ep, sel4.cspace_depth_root, sel4.rights_write, done_badge))
                         end if
                         if cap_id == ipc.cap_id_procmgr and procmgr_ep <> 0 then
                             check_err("mint_procmgr", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, procmgr_ep, sel4.cspace_depth_root, sel4.rights_call, 0))
@@ -336,8 +352,15 @@ load_elf_manifest: (st: u64, elf_base: u64, service_ep: u64, irq_cap: u64, uart_
             seg_end := p_vaddr + p_memsz
             mut vpage := seg_start
             while vpage < seg_end do
-                frame := alloc_frame_reusable(st, track_reclaim)
+                frame := alloc_object(st, sel4.obj_small_page, sel4.obj_small_page_bits)
+                saved_ut := sel4.read_u64(st + st_active_ut)
+                saved_pid := sel4.read_u64(st + st_active_pid)
+                sel4.write_u64(st + st_active_ut, sel4.read_u64(st + st_ram_untyped))
+                sel4.write_u64(st + st_active_pid, 0)
                 check_err("map_elf_scratch", map_page(st, sel4.cap_init_vspace, frame, elf_scratch_vaddr, sel4.rights_rw))
+                sel4.write_u64(st + st_active_ut, saved_ut)
+                sel4.write_u64(st + st_active_pid, saved_pid)
+
                 mut z: u64 = 0
                 while z < sel4.page_size do
                     sel4.write_u64(elf_scratch_vaddr + z, 0)
@@ -358,42 +381,45 @@ load_elf_manifest: (st: u64, elf_base: u64, service_ep: u64, irq_cap: u64, uart_
                     check_err("unify_icache", sel4.arm_page_unify_instruction(ipc_buf, frame, 0, sel4.page_size))
                 end if
                 check_err("unmap_elf_scratch", sel4.arm_page_unmap(ipc_buf, frame))
-                check_err("map_elf_page", map_page_tracked(st, new_vspace, frame, vpage, seg_rights, seg_attr, track_reclaim))
+                check_err("map_elf_page", map_page_attr(st, new_vspace, frame, vpage, seg_rights, seg_attr))
                 vpage = vpage + sel4.page_size
             end while
         end if
         ph_i = ph_i + 1
     end while
 
-    child_ipc_frame := alloc_frame_reusable(st, track_reclaim)
-    child_stack_frame := alloc_frame_reusable(st, track_reclaim)
+    -- Map zeroed IPC page + 16 KiB (4-page) stack with ExecuteNever
+    child_ipc_frame := alloc_object(st, sel4.obj_small_page, sel4.obj_small_page_bits)
     zero_frame(st, child_ipc_frame)
-    zero_frame(st, child_stack_frame)
-    check_err("map_child_ipc", map_page_tracked(st, new_vspace, child_ipc_frame, child_ipc_vaddr_default, sel4.rights_rw, sel4.vm_attr_rw_xn, track_reclaim))
-    check_err("map_child_stack", map_page_tracked(st, new_vspace, child_stack_frame, child_stack_vaddr_default, sel4.rights_rw, sel4.vm_attr_rw_xn, track_reclaim))
+    check_err("map_child_ipc", map_page_attr(st, new_vspace, child_ipc_frame, child_ipc_vaddr_default, sel4.rights_rw, sel4.vm_attr_rw_xn))
+
+    mut sp_i: u64 = 0
+    while sp_i < child_stack_pages do
+        sf := alloc_object(st, sel4.obj_small_page, sel4.obj_small_page_bits)
+        zero_frame(st, sf)
+        check_err("map_child_stack", map_page_attr(st, new_vspace, sf, child_stack_base + (sp_i * sel4.page_size), sel4.rights_rw, sel4.vm_attr_rw_xn))
+        sp_i = sp_i + 1
+    end while
 
     mut fault_ep_cptr: u64 = 0
-    if track_reclaim and done_ep <> 0 then
-        check_err("mint_fault_ep", sel4.cnode_mint(ipc_buf, cnode_cap, child_cap_fault, child_cnode_bits, sel4.cap_init_cnode, done_ep, sel4.cspace_depth_root, sel4.rights_call, child_fault_badge))
+    if fault_badge <> 0 and done_ep <> 0 then
+        check_err("mint_fault_ep", sel4.cnode_mint(ipc_buf, cnode_cap, child_cap_fault, child_cnode_bits, sel4.cap_init_cnode, done_ep, sel4.cspace_depth_root, sel4.rights_call, fault_badge))
         fault_ep_cptr = child_cap_fault
     end if
 
     tcb_cap = alloc_object(st, sel4.obj_tcb, sel4.obj_tcb_bits)
-    if track_reclaim then
-        track_child_cap(st, tcb_cap)
-    end if
     check_err("child_tcb_configure", sel4.tcb_configure(ipc_buf, tcb_cap, fault_ep_cptr, cnode_cap, sel4.cspace_depth_root - child_cnode_bits, new_vspace, child_ipc_vaddr_default, child_ipc_frame))
     check_err("child_tcb_prio", sel4.tcb_set_priority(ipc_buf, tcb_cap, sel4.cap_init_tcb, sel4.max_priority))
     mut res_bit: u64 = 0
     if resume_now then
         res_bit = 1
     end if
-    check_err("child_tcb_regs", sel4.tcb_write_registers(ipc_buf, tcb_cap, res_bit, e_entry, child_stack_vaddr_default + child_stack_top_offset, child_ipc_vaddr_default))
+    check_err("child_tcb_regs", sel4.tcb_write_registers(ipc_buf, tcb_cap, res_bit, e_entry, child_stack_top, child_ipc_vaddr_default))
     sel4.write_u64(st + st_spawned_cnt, sel4.read_u64(st + st_spawned_cnt) + 1)
 end load_elf_manifest
 
 -- ============================================================================
--- BootInfo Device & DMA Delegation Helpers (mapped ONLY into target driver VSpaces)
+-- BootInfo Device & DMA Delegation Helpers
 -- ============================================================================
 
 find_largest_ram_untyped: (bi: u64) -> (best_cap: u64) =
@@ -415,8 +441,6 @@ find_largest_ram_untyped: (bi: u64) -> (best_cap: u64) =
     end while
 end find_largest_ram_untyped
 
--- Retype `num_pages` device MMIO frames starting at `target_paddr` into root CSlots
--- and store their CSlot numbers at `out_caps_addr[0..num_pages-1]`.
 retype_device_frames: (st: u64, bi: u64, target_paddr: u64, num_pages: u64, out_caps_addr: u64) -> (ok: bool) =
     ipc_buf := sel4.read_u64(st + st_ipc_buf)
     ut_start := sel4.read_u64(bi + bi_off_untyped_start)
@@ -451,7 +475,6 @@ retype_device_frames: (st: u64, bi: u64, target_paddr: u64, num_pages: u64, out_
     end while
 end retype_device_frames
 
--- Map `num_pages` copied device frame caps from `caps_addr` into `target_vspace` at `dst_vaddr`.
 map_device_copies_to_vspace: (st: u64, target_vspace: u64, caps_addr: u64, num_pages: u64, dst_vaddr: u64) -> none =
     ipc_buf := sel4.read_u64(st + st_ipc_buf)
     mut p: u64 = 0
@@ -459,13 +482,11 @@ map_device_copies_to_vspace: (st: u64, target_vspace: u64, caps_addr: u64, num_p
         orig := sel4.read_u64(caps_addr + (p * 8))
         dup := alloc_slot(st)
         check_err("copy_dev_frame", sel4.cnode_copy(ipc_buf, sel4.cap_init_cnode, dup, sel4.cspace_depth_root, sel4.cap_init_cnode, orig, sel4.cspace_depth_root, sel4.rights_all))
-        check_err("map_dev_drv", map_page_tracked(st, target_vspace, dup, dst_vaddr + (p * sel4.page_size), sel4.rights_rw, sel4.vm_attr_device, false))
+        check_err("map_dev_drv", map_page_attr(st, target_vspace, dup, dst_vaddr + (p * sel4.page_size), sel4.rights_rw, sel4.vm_attr_device))
         p = p + 1
     end while
 end map_device_copies_to_vspace
 
--- Allocate a 4 KiB DMA page from an unused secondary RAM untyped, write its physical
--- address to `+dma_off_paddr`, unmap from root, and map ONLY into `target_vspace` at `dma_vaddr`.
 alloc_dma_for_vspace: (st: u64, bi: u64, target_vspace: u64) -> (dma_paddr: u64) =
     ipc_buf := sel4.read_u64(st + st_ipc_buf)
     main_ut := sel4.read_u64(st + st_ram_untyped)
@@ -483,10 +504,10 @@ alloc_dma_for_vspace: (st: u64, bi: u64, target_vspace: u64) -> (dma_paddr: u64)
             frame := alloc_slot(st)
             if sel4.untyped_retype(ipc_buf, ut_cap, sel4.obj_small_page, sel4.obj_small_page_bits, sel4.cap_init_cnode, 0, 0, frame, 1) == sel4.no_error then
                 paddr := sel4.read_u64(desc)
-                check_err("dma_stage_map", map_page_tracked(st, sel4.cap_init_vspace, frame, elf_scratch_vaddr, sel4.rights_rw, sel4.vm_attr_device, false))
+                check_err("dma_stage_map", map_page_attr(st, sel4.cap_init_vspace, frame, elf_scratch_vaddr, sel4.rights_rw, sel4.vm_attr_device))
                 sel4.write_u64(elf_scratch_vaddr + dma_off_paddr, paddr)
                 check_err("dma_stage_unmap", sel4.arm_page_unmap(ipc_buf, frame))
-                check_err("dma_drv_map", map_page_tracked(st, target_vspace, frame, dma_vaddr, sel4.rights_rw, sel4.vm_attr_device, false))
+                check_err("dma_drv_map", map_page_attr(st, target_vspace, frame, dma_vaddr, sel4.rights_rw, sel4.vm_attr_device))
                 sel4.write_u64(st + st_dma_used_ut, ut_cap)
                 dma_paddr = paddr
                 return
@@ -531,7 +552,7 @@ append_dec: (dst: u64, pos: u64, val: u64) -> (next_pos: u64) =
 end append_dec
 
 -- ============================================================================
--- Entry Point (`_sel4_start` -> `root_main` -> `procmgr`)
+-- Entry Point (`_sel4_start` -> `root_main` -> Non-Blocking `procmgr`)
 -- ============================================================================
 
 link(symbol: "_sel4_start")
@@ -560,9 +581,9 @@ end start_entry
 
 link(symbol: "landin_root_main")
 public root_main: (bi: u64) -> none =
-    sel4.debug_print("\n==================================================\n")
-    sel4.debug_print("  Signet: Minimal TCB Root & Full ELF64 Isolation\n")
-    sel4.debug_print("==================================================\n")
+    sel4.debug_print("\n==========================================================\n")
+    sel4.debug_print("  Signet: Minimal TCB + Per-Process Slabs + Non-Blocking procmgr\n")
+    sel4.debug_print("==========================================================\n")
 
     ipc_buf := sel4.read_u64(bi + bi_off_ipc_buf)
     empty_start := sel4.read_u64(bi + bi_off_empty_start)
@@ -574,16 +595,34 @@ public root_main: (bi: u64) -> none =
     sel4.write_u64(st + st_next_slot, empty_start)
     sel4.write_u64(st + st_end_slot, empty_end)
     sel4.write_u64(st + st_ram_untyped, ram_ut)
-    sel4.write_u64(st + st_frame_pool_cnt, 0)
     sel4.write_u64(st + st_cslot_pool_cnt, 0)
     sel4.write_u64(st + st_spawned_cnt, 0)
-    sel4.write_u64(st + st_reclaimed_total, 0)
-    sel4.write_u64(st + st_child_frames_len, 0)
-    sel4.write_u64(st + st_child_caps_len, 0)
+    sel4.write_u64(st + st_reclaimed_slabs, 0)
     sel4.write_u64(st + st_dma_used_ut, 0)
+    sel4.write_u64(st + st_active_ut, ram_ut)
+    sel4.write_u64(st + st_active_pid, 0)
 
+    -- Map pool page (`pool_vaddr`) and live process table page (`ptable_vaddr`)
     pool_frame := alloc_object(st, sel4.obj_small_page, sel4.obj_small_page_bits)
-    check_err("map_pool_page", map_page(st, sel4.cap_init_vspace, pool_frame, pool_vaddr, sel4.rights_rw))
+    ptable_frame := alloc_object(st, sel4.obj_small_page, sel4.obj_small_page_bits)
+    check_err("map_pool", map_page(st, sel4.cap_init_vspace, pool_frame, pool_vaddr, sel4.rights_rw))
+    check_err("map_ptable", map_page(st, sel4.cap_init_vspace, ptable_frame, ptable_vaddr, sel4.rights_rw))
+
+    -- Carve 8 reusable 256 KiB per-process untyped slabs for dynamic children!
+    mut pi: u64 = 1
+    while pi <= max_dyn_procs do
+        pe := proc_entry(pi)
+        slab_cap := alloc_object(st, sel4.obj_untyped, slab_size_bits)
+        sel4.write_u64(pe + pe_state, proc_state_free)
+        sel4.write_u64(pe + pe_app_id, 0)
+        sel4.write_u64(pe + pe_slab_ut, slab_cap)
+        sel4.write_u64(pe + pe_tcb, 0)
+        sel4.write_u64(pe + pe_vfs_rights, 0)
+        sel4.write_u64(pe + pe_cslot_cnt, 0)
+        sel4.write_u64(pe + pe_waiter_slot, 0)
+        sel4.write_u64(pe + pe_seq_pid, 0)
+        pi = pi + 1
+    end while
 
     -- Locate all 7 standalone ELF64 binaries inside USTAR `initrd.tar`
     tar_start := get_initrd_start()
@@ -601,7 +640,6 @@ public root_main: (bi: u64) -> none =
     ninep_ep := alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
     vfs_ep := alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
     procmgr_ep := alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
-    elf_done_ep := alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
 
     -- 1. Boot standalone `uartd.elf` (PL011 MMIO + IRQ 33 bound Notification + sring)
     pl011_caps_buf := ipc_buf + 0xB00
@@ -613,7 +651,7 @@ public root_main: (bi: u64) -> none =
         check_err("mint_uart_ntfn", sel4.cnode_mint(ipc_buf, sel4.cap_init_cnode, uart_ntfn_badged, sel4.cspace_depth_root, sel4.cap_init_cnode, uart_ntfn, sel4.cspace_depth_root, sel4.rights_all, pl011_irq_badge))
         check_err("irq_set_ntfn", sel4.irq_handler_set_notification(ipc_buf, uart_irq, uart_ntfn_badged))
 
-        t_uart := load_elf_manifest(st, uartd_elf, uart_ep, uart_irq, 0, 0, 0, 0, 0, 0, 0, false, false)
+        t_uart := load_elf_manifest(st, uartd_elf, uart_ep, uart_irq, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
         uart_vs := sel4.read_u64(st + st_last_vspace)
         map_device_copies_to_vspace(st, uart_vs, pl011_caps_buf, 1, pl011_vaddr)
         check_err("bind_uart_ntfn", sel4.tcb_bind_notification(ipc_buf, t_uart, uart_ntfn))
@@ -621,19 +659,17 @@ public root_main: (bi: u64) -> none =
         ipc.console_write(ipc_buf, uart_ep, "[uartd.elf] isolated PL011 IRQ-33 driver online.\n")
     end if
 
-    -- 2. Retype VirtIO-MMIO frames (0x0A000000..0x0A003FFF) and delegate copies to `blkd.elf` & `9pd.elf`
+    -- 2. Boot standalone `blkd.elf` and `ninepd.elf`
     virtio_caps_buf := ipc_buf + 0xB40
     if retype_device_frames(st, bi, virtio_paddr, virtio_pages, virtio_caps_buf) then
-        -- 2a. Boot standalone `blkd.elf`
-        t_blk := load_elf_manifest(st, blkd_elf, blk_ep, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        t_blk := load_elf_manifest(st, blkd_elf, blk_ep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
         blk_vs := sel4.read_u64(st + st_last_vspace)
         map_device_copies_to_vspace(st, blk_vs, virtio_caps_buf, virtio_pages, virtio_vaddr)
         _ = alloc_dma_for_vspace(st, bi, blk_vs)
         check_err("resume_blkd", sel4.tcb_resume(ipc_buf, t_blk))
         ipc.console_write(ipc_buf, uart_ep, "[blkd.elf] isolated virtio-blk driver online.\n")
 
-        -- 2b. Boot standalone `ninepd.elf` (`virtio-9p` `/host` mount)
-        t_9p := load_elf_manifest(st, ninepd_elf, ninep_ep, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        t_9p := load_elf_manifest(st, ninepd_elf, ninep_ep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
         ninep_vs := sel4.read_u64(st + st_last_vspace)
         map_device_copies_to_vspace(st, ninep_vs, virtio_caps_buf, virtio_pages, virtio_vaddr)
         _ = alloc_dma_for_vspace(st, bi, ninep_vs)
@@ -641,8 +677,8 @@ public root_main: (bi: u64) -> none =
         ipc.console_write(ipc_buf, uart_ep, "[9pd.elf] isolated virtio-9p driver (/host) online.\n")
     end if
 
-    -- 3. Boot standalone `vfsd.elf` (16 KiB VFS frames mapped ONLY into `vfsd`'s VSpace)
-    t_vfs := load_elf_manifest(st, vfsd_elf, vfs_ep, 0, 0, 0, 0, blk_ep, 0, 0, 0, false, false)
+    -- 3. Boot standalone `vfsd.elf` (`gefs`-style CoW B-tree + `Kxattr` + `Ksnap`)
+    t_vfs := load_elf_manifest(st, vfsd_elf, vfs_ep, 0, 0, 0, 0, blk_ep, 0, 0, 0, 0, 0, false)
     vfs_vs := sel4.read_u64(st + st_last_vspace)
     mut p: u64 = 0
     while p < vfs_pages do
@@ -652,73 +688,193 @@ public root_main: (bi: u64) -> none =
         p = p + 1
     end while
     check_err("resume_vfsd", sel4.tcb_resume(ipc_buf, t_vfs))
-    ipc.console_write(ipc_buf, uart_ep, "[vfsd.elf] isolated persistent VFS online.\n")
+    ipc.console_write(ipc_buf, uart_ep, "[vfsd.elf] isolated gefs CoW B-tree + Kxattr VFS online.\n")
 
+    -- 4. Boot standalone `shell.elf`
+    _ = load_elf_manifest(st, shell_elf, 0, 0, uart_ep, vfs_ep, procmgr_ep, blk_ep, ninep_ep, 0, 0, 0, ipc.cap_right_rw, true)
+
+    -- 5. Unified Non-Blocking `procmgr` Event Loop on `procmgr_ep`!
+    --    - badge == 0:             client RPC (`op_spawn`, `op_wait`, `op_ps`, `op_caps`)
+    --    - badge & 0x1000 != 0:    child `pid = badge & 0xFF` exited normally
+    --    - badge & 0x8000 != 0:    child `pid = badge & 0xFF` faulted
     scratch := ipc_buf + sel4.ipc_scratch_offset
     payload := ipc_buf + ipc.payload_offset
+    rpc_reply_slot := alloc_slot(st)
+    mut next_seq_pid: u64 = 6
 
-    -- 4. Boot-time verification: spawn `hello.elf` and reap its resources
-    t_hello := load_elf_manifest(st, hello_elf, 0, 0, uart_ep, vfs_ep, 0, 0, 0, elf_done_ep, ipc.cap_right_ro, true, true)
-    if t_hello <> 0 then
-        sel4.syscall_raw(sel4.sys_recv, elf_done_ep, 0, 0, 0, 0, 0, scratch)
-        reap_child(st, t_hello)
-    end if
-
-    -- 5. Spawn standalone `shell.elf`
-    _ = load_elf_manifest(st, shell_elf, 0, 0, uart_ep, vfs_ep, procmgr_ep, blk_ep, ninep_ep, 0, ipc.cap_right_rw, false, true)
-
-    -- 6. Minimal `procmgr` loop: `op_spawn` (with fault_ep + reap) & `op_ps`
-    reply_slot := alloc_slot(st)
     while true do
         sel4.syscall_raw(sel4.sys_recv, procmgr_ep, 0, 0, 0, 0, 0, scratch)
-        op := sel4.read_u64(scratch + 16)
-        app_id := sel4.read_u64(scratch + 24)
-        vfs_policy := sel4.read_u64(scratch + 32)
-        check_err("save_caller", sel4.cnode_save_caller(ipc_buf, sel4.cap_init_cnode, reply_slot, sel4.cspace_depth_root))
+        badge := sel4.read_u64(scratch + 0)
 
-        mut rep_st: u64 = ipc.status_invalid_op
-        mut rep_mr1: u64 = 0
-        mut rep_len: u64 = 2
-
-        if op == ipc.op_spawn then
-            mut child_tcb: u64 = 0
-            if app_id == ipc.app_id_hello then
-                child_tcb = load_elf_manifest(st, hello_elf, 0, 0, uart_ep, vfs_ep, 0, 0, 0, elf_done_ep, vfs_policy, true, true)
-            end if
-            if app_id == ipc.app_id_edit then
-                child_tcb = load_elf_manifest(st, edit_elf, 0, 0, uart_ep, vfs_ep, 0, 0, 0, elf_done_ep, vfs_policy, true, true)
-            end if
-            if child_tcb <> 0 then
-                sel4.syscall_raw(sel4.sys_recv, elf_done_ep, 0, 0, 0, 0, 0, scratch)
-                exit_badge := sel4.read_u64(scratch + 0)
-                reap_child(st, child_tcb)
-                if exit_badge == child_fault_badge then
-                    ipc.console_write(ipc_buf, uart_ep, "[signet] child faulted -> reaped cleanly\n")
-                    rep_st = ipc.status_io_err
+        -- Handle async child exit or fault notification
+        if (badge & (badge_exit_flag | badge_fault_flag)) <> 0 then
+            pid_slot := badge & badge_pid_mask
+            if pid_slot > 0 and pid_slot <= max_dyn_procs then
+                pe := proc_entry(pid_slot)
+                is_fault := (badge & badge_fault_flag) <> 0
+                reap_proc(st, pid_slot)
+                mut wait_st: u64 = ipc.status_ok
+                if is_fault then
+                    ipc.console_write(ipc_buf, uart_ep, "[procmgr] child faulted -> 256 KiB slab revoked cleanly\n")
+                    wait_st = ipc.status_io_err
+                end if
+                wslot := sel4.read_u64(pe + pe_waiter_slot)
+                if wslot <> 0 then
+                    sel4.write_u64(pe + pe_waiter_slot, 0)
+                    sel4.write_u64(pe + pe_state, proc_state_free)
+                    wtag := sel4.msg_info_new(0, 0, 0, 1)
+                    sel4.syscall_raw(sel4.sys_send, wslot, wtag, wait_st, 0, 0, 0, scratch)
+                    free_slot(st, wslot)
                 else
-                    rep_st = ipc.status_ok
+                    if is_fault then
+                        sel4.write_u64(pe + pe_state, proc_state_faulted)
+                    else
+                        sel4.write_u64(pe + pe_state, proc_state_exited)
+                    end if
                 end if
             end if
-        end if
+        else
+            -- Handle client RPC (`op_spawn`, `op_wait`, `op_ps`, `op_caps`)
+            op := sel4.read_u64(scratch + 16)
+            arg1 := sel4.read_u64(scratch + 24)
+            arg2 := sel4.read_u64(scratch + 32)
 
-        if op == ipc.op_ps then
-            mut pos: u64 = 0
-            pos = append_str(payload, pos, "Signet procmgr live status (full TCB isolation):\n  ELF spawns:       ")
-            pos = append_dec(payload, pos, sel4.read_u64(st + st_spawned_cnt))
-            pos = append_str(payload, pos, "\n  Reclaimed frames: ")
-            pos = append_dec(payload, pos, sel4.read_u64(st + st_reclaimed_total))
-            pos = append_str(payload, pos, " (free pool=")
-            pos = append_dec(payload, pos, sel4.read_u64(st + st_frame_pool_cnt))
-            pos = append_str(payload, pos, ")\n  Free CSlot pool:  ")
-            pos = append_dec(payload, pos, sel4.read_u64(st + st_cslot_pool_cnt))
-            pos = append_str(payload, pos, "\n")
-            rep_st = ipc.status_ok
-            rep_mr1 = pos
-            rep_len = ipc.inline_msg_len(pos)
-        end if
+            -- If `op_wait` on a still-running child, save the one-shot reply cap directly
+            -- into a dedicated waiter CSlot (reply caps cannot be copied via CNodeCopy).
+            if op == ipc.op_wait and arg1 > 0 and arg1 <= max_dyn_procs and sel4.read_u64(proc_entry(arg1) + pe_state) == proc_state_running then
+                wslot := alloc_slot(st)
+                check_err("save_waiter", sel4.cnode_save_caller(ipc_buf, sel4.cap_init_cnode, wslot, sel4.cspace_depth_root))
+                sel4.write_u64(proc_entry(arg1) + pe_waiter_slot, wslot)
+            else
+                check_err("save_rpc_caller", sel4.cnode_save_caller(ipc_buf, sel4.cap_init_cnode, rpc_reply_slot, sel4.cspace_depth_root))
 
-        rep_tag := sel4.msg_info_new(0, 0, 0, rep_len)
-        sel4.syscall_raw(sel4.sys_send, reply_slot, rep_tag, rep_st, rep_mr1, 0, 0, scratch)
+                mut rep_st: u64 = ipc.status_invalid_op
+                mut rep_mr1: u64 = 0
+                mut rep_len: u64 = 2
+
+                if op == ipc.op_spawn then
+                    mut free_pid: u64 = 0
+                    mut s: u64 = 1
+                    while s <= max_dyn_procs do
+                        if sel4.read_u64(proc_entry(s) + pe_state) == proc_state_free then
+                            free_pid = s
+                            s = max_dyn_procs + 1
+                        end if
+                        s = s + 1
+                    end while
+                    mut elf_ptr: u64 = 0
+                    if arg1 == ipc.app_id_hello then
+                        elf_ptr = hello_elf
+                    end if
+                    if arg1 == ipc.app_id_edit then
+                        elf_ptr = edit_elf
+                    end if
+                    if free_pid <> 0 and elf_ptr <> 0 then
+                        pe := proc_entry(free_pid)
+                        slab := sel4.read_u64(pe + pe_slab_ut)
+                        sel4.write_u64(pe + pe_cslot_cnt, 0)
+                        sel4.write_u64(st + st_active_ut, slab)
+                        sel4.write_u64(st + st_active_pid, free_pid)
+                        tcb := load_elf_manifest(st, elf_ptr, 0, 0, uart_ep, vfs_ep, 0, 0, 0, procmgr_ep, badge_exit_flag | free_pid, badge_fault_flag | free_pid, arg2, true)
+                        sel4.write_u64(st + st_active_ut, ram_ut)
+                        sel4.write_u64(st + st_active_pid, 0)
+                        if tcb <> 0 then
+                            sel4.write_u64(pe + pe_state, proc_state_running)
+                            sel4.write_u64(pe + pe_app_id, arg1)
+                            sel4.write_u64(pe + pe_tcb, tcb)
+                            sel4.write_u64(pe + pe_vfs_rights, arg2)
+                            sel4.write_u64(pe + pe_waiter_slot, 0)
+                            sel4.write_u64(pe + pe_seq_pid, next_seq_pid)
+                            next_seq_pid = next_seq_pid + 1
+                            rep_st = ipc.status_ok
+                            rep_mr1 = free_pid
+                        end if
+                    end if
+                end if
+
+                if op == ipc.op_wait then
+                    pid_slot := arg1
+                    if pid_slot > 0 and pid_slot <= max_dyn_procs then
+                        pe := proc_entry(pid_slot)
+                        pst := sel4.read_u64(pe + pe_state)
+                        if pst == proc_state_exited then
+                            sel4.write_u64(pe + pe_state, proc_state_free)
+                            rep_st = ipc.status_ok
+                        end if
+                        if pst == proc_state_faulted then
+                            sel4.write_u64(pe + pe_state, proc_state_free)
+                            rep_st = ipc.status_io_err
+                        end if
+                    end if
+                end if
+
+                if op == ipc.op_ps then
+                    mut active: u64 = 5
+                    mut s: u64 = 1
+                    while s <= max_dyn_procs do
+                        if sel4.read_u64(proc_entry(s) + pe_state) == proc_state_running then
+                            active = active + 1
+                        end if
+                        s = s + 1
+                    end while
+                    mut pos: u64 = 0
+                    pos = append_str(payload, pos, "Signet procmgr (non-blocking + 256 KiB untyped slabs):\n  Active isolated ELFs: ")
+                    pos = append_dec(payload, pos, active)
+                    pos = append_str(payload, pos, "\n  Total ELF spawns:     ")
+                    pos = append_dec(payload, pos, sel4.read_u64(st + st_spawned_cnt))
+                    pos = append_str(payload, pos, "\n  Slabs revoked (100%): ")
+                    pos = append_dec(payload, pos, sel4.read_u64(st + st_reclaimed_slabs))
+                    pos = append_str(payload, pos, "\n  Free CSlot pool:      ")
+                    pos = append_dec(payload, pos, sel4.read_u64(st + st_cslot_pool_cnt))
+                    pos = append_str(payload, pos, "\n")
+                    rep_st = ipc.status_ok
+                    rep_mr1 = pos
+                    rep_len = ipc.inline_msg_len(pos)
+                end if
+
+                if op == ipc.op_caps then
+                    mut pos: u64 = 0
+                    pos = append_str(payload, pos, "PID  Binary     State    CSpace & Slab\n")
+                    pos = append_str(payload, pos, "  1  uartd.elf  running  PL011 MMIO + IRQ 33 + sring\n")
+                    pos = append_str(payload, pos, "  2  blkd.elf   running  virtio-blk MMIO + DMA\n")
+                    pos = append_str(payload, pos, "  3  9pd.elf    running  virtio-9p MMIO + DMA (/host)\n")
+                    pos = append_str(payload, pos, "  4  vfsd.elf   running  gefs CoW B-tree + blk_ep\n")
+                    pos = append_str(payload, pos, "  5  shell.elf  running  uart, vfs(RW/RO), procmgr, blk, 9p\n")
+                    mut s: u64 = 1
+                    while s <= max_dyn_procs do
+                        pe := proc_entry(s)
+                        pst := sel4.read_u64(pe + pe_state)
+                        if pst <> proc_state_free then
+                            pos = append_str(payload, pos, "  ")
+                            pos = append_dec(payload, pos, sel4.read_u64(pe + pe_seq_pid))
+                            pos = append_str(payload, pos, "  ")
+                            if sel4.read_u64(pe + pe_app_id) == ipc.app_id_hello then
+                                pos = append_str(payload, pos, "hello.elf  ")
+                            else
+                                pos = append_str(payload, pos, "edit.elf   ")
+                            end if
+                            if pst == proc_state_running then
+                                pos = append_str(payload, pos, "running  256K slab, vfs=")
+                            else
+                                pos = append_str(payload, pos, "exited   256K slab, vfs=")
+                            end if
+                            if sel4.read_u64(pe + pe_vfs_rights) == ipc.cap_right_ro then
+                                pos = append_str(payload, pos, "RO\n")
+                            else
+                                pos = append_str(payload, pos, "RW\n")
+                            end if
+                        end if
+                        s = s + 1
+                    end while
+                    rep_st = ipc.status_ok
+                    rep_mr1 = pos
+                    rep_len = ipc.inline_msg_len(pos)
+                end if
+
+                rep_tag := sel4.msg_info_new(0, 0, 0, rep_len)
+                sel4.syscall_raw(sel4.sys_send, rpc_reply_slot, rep_tag, rep_st, rep_mr1, 0, 0, scratch)
+            end if
+        end if
     end while
 end root_main
 

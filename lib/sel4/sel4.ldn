@@ -108,6 +108,9 @@ public inv_arm_asid_pool_assign: u64 = 48
 -- Kernel Object Types & Size Exponents (aarch64)
 -- ============================================================================
 
+--- Raw untyped memory object (`seL4_UntypedObject`, size `2^size_bits`).
+public obj_untyped: u64 = 0
+
 --- Thread Control Block (`seL4_TCBObject`, size 2^11 = 2 KiB).
 public obj_tcb: u64 = 1
 

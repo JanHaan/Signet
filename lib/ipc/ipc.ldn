@@ -40,18 +40,31 @@ public op_create: u64 = 7
 --- Release a stream or handle capability.
 public op_close: u64 = 8
 
+--- Set a Signet `Kxattr` extended attribute on a file (`SETXATTR`).
+public op_setxattr: u64 = 9
+
+--- Get a Signet `Kxattr` extended attribute from a file (`GETXATTR`).
+public op_getxattr: u64 = 10
+
+--- Create an O(1) `gefs` CoW snapshot (`SNAP`).
+public op_snap: u64 = 11
+
 -- ============================================================================
 -- procmgr Extension Opcodes & Built-In App IDs
 -- ============================================================================
 
 --- Spawn an initrd ELF64 binary (`mr1` = app_id, `mr2` = VFS rights policy mask).
+--- Non-blocking: returns `(status_ok, pid)` immediately.
 public op_spawn: u64 = 16
 
---- Wait for a spawned child process to exit.
+--- Wait asynchronously for spawned child `pid` (`mr1`) to exit or fault and reap its slab.
 public op_wait: u64 = 17
 
---- Query live `procmgr` spawn counts and frame/CSlot reclamation telemetry.
+--- Query live `procmgr` spawn counts, slab reclaims, and active process count.
 public op_ps: u64 = 18
+
+--- Query live dynamic `/proc/caps` table generated from `procmgr`'s process table.
+public op_caps: u64 = 19
 
 --- Well-known `procmgr` app ID for `hello.elf`.
 public app_id_hello: u64 = 1
