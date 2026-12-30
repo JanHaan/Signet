@@ -83,25 +83,176 @@ print_ipc_payload: (ipc_buf: u64, n: u64) -> none =
     ipc.console_write_buf(ipc_buf, cap_console, tmp, k)
 end print_ipc_payload
 
--- Read a file by name over `vfs_cap` (`op_read`) and print its contents.
+-- Read a file by name over `vfs_cap` (`op_read`, chunked for multi-block files > 1 KiB).
 shell_cat: (ipc_buf: u64, vfs_cap: u64, name_addr: u64, name_len: u64) -> none =
     scratch := ipc_buf + sel4.ipc_scratch_offset
     payload := ipc_buf + ipc.payload_offset
+    mut off: u64 = 0
+    mut got_any := false
+    mut done := false
+    while not done and off < 8192 do
+        mut i: u64 = 0
+        while i < name_len do
+            sel4.write_u8(payload + i, sel4.read_u8(name_addr + i))
+            i = i + 1
+        end while
+        tag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(name_len))
+        sel4.syscall_raw(sel4.sys_call, vfs_cap, tag, ipc.op_read, name_len, off, 0, scratch)
+        st := sel4.read_u64(scratch + 16)
+        n := sel4.read_u64(scratch + 24)
+        if st == ipc.status_ok then
+            got_any = true
+            if n == 0 then
+                done = true
+            else
+                -- Print in 512-byte chunks because `off_reply_tmp` is 512 B
+                mut p: u64 = 0
+                while p < n do
+                    mut chunk := n - p
+                    if chunk > max_reply_copy then
+                        chunk = max_reply_copy
+                    end if
+                    tmp := ipc_buf + off_reply_tmp
+                    mut k: u64 = 0
+                    while k < chunk do
+                        sel4.write_u8(tmp + k, sel4.read_u8(payload + p + k))
+                        k = k + 1
+                    end while
+                    ipc.console_write_buf(ipc_buf, cap_console, tmp, chunk)
+                    p = p + chunk
+                end while
+                off = off + n
+                if n < 512 then
+                    done = true
+                end if
+            end if
+        else
+            if not got_any then
+                ipc.console_write(ipc_buf, cap_console, "not found\n")
+            end if
+            done = true
+        end if
+    end while
+end shell_cat
+
+-- Create a hierarchical directory in `gefs` (`mkdir <path>`).
+shell_mkdir: (ipc_buf: u64, args_addr: u64, args_len: u64) -> none =
+    if args_len == 0 or args_len > 96 then
+        ipc.console_write(ipc_buf, cap_console, "usage: mkdir <dir>\n")
+        return
+    end if
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    payload := ipc_buf + ipc.payload_offset
     mut i: u64 = 0
-    while i < name_len do
-        sel4.write_u8(payload + i, sel4.read_u8(name_addr + i))
+    while i < args_len do
+        sel4.write_u8(payload + i, sel4.read_u8(args_addr + i))
         i = i + 1
     end while
-    tag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(name_len))
-    sel4.syscall_raw(sel4.sys_call, vfs_cap, tag, ipc.op_read, name_len, 0, 0, scratch)
-    st := sel4.read_u64(scratch + 16)
-    n := sel4.read_u64(scratch + 24)
-    if st == ipc.status_ok then
-        print_ipc_payload(ipc_buf, n)
+    tag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(args_len))
+    sel4.syscall_raw(sel4.sys_call, cap_vfs_rw, tag, ipc.op_create, args_len, 1, 0, scratch)
+    if sel4.read_u64(scratch + 16) == ipc.status_ok then
+        ipc.console_write(ipc_buf, cap_console, "mkdir ok\n")
     else
-        ipc.console_write(ipc_buf, cap_console, "not found\n")
+        ipc.console_write(ipc_buf, cap_console, "mkdir error\n")
     end if
-end shell_cat
+end shell_mkdir
+
+-- Copy a file (including multi-block > 1 KiB files!) between `/host` (9pd) and `/` (gefs).
+-- Usage: `cp <src> <dst>` (prefix `/host/` targets `cap_ninep`; otherwise `cap_vfs_rw`).
+shell_cp: (ipc_buf: u64, args_addr: u64, args_len: u64) -> none =
+    mut sp: u64 = 0
+    while sp < args_len and sel4.read_u8(args_addr + sp) <> ascii_space do
+        sp = sp + 1
+    end while
+    if sp == 0 or sp + 1 >= args_len then
+        ipc.console_write(ipc_buf, cap_console, "usage: cp <src> <dst> (use /host/<file> for host)\n")
+        return
+    end if
+    mut src_addr := args_addr
+    mut src_len := sp
+    mut dst_addr := args_addr + sp + 1
+    mut dst_len := args_len - (sp + 1)
+    mut src_cap := cap_vfs_rw
+    mut dst_cap := cap_vfs_rw
+    if ipc.buf_starts_with(src_addr, src_len, "/host/") then
+        src_cap = cap_ninep
+        src_addr = src_addr + 6
+        src_len = src_len - 6
+    end if
+    if ipc.buf_starts_with(dst_addr, dst_len, "/host/") then
+        dst_cap = cap_ninep
+        dst_addr = dst_addr + 6
+        dst_len = dst_len - 6
+    end if
+    if src_len == 0 or dst_len == 0 then
+        ipc.console_write(ipc_buf, cap_console, "usage: cp <src> <dst>\n")
+        return
+    end if
+
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    payload := ipc_buf + ipc.payload_offset
+    tmp := ipc_buf + off_reply_tmp
+    mut off: u64 = 0
+    mut done := false
+    mut err := false
+    while not done and off < 8192 do
+        mut i: u64 = 0
+        while i < src_len do
+            sel4.write_u8(payload + i, sel4.read_u8(src_addr + i))
+            i = i + 1
+        end while
+        rtag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(src_len))
+        sel4.syscall_raw(sel4.sys_call, src_cap, rtag, ipc.op_read, src_len, off, 0, scratch)
+        rst := sel4.read_u64(scratch + 16)
+        mut rn := sel4.read_u64(scratch + 24)
+        if rst <> ipc.status_ok then
+            err = true
+            done = true
+        else
+            if rn == 0 and off > 0 then
+                done = true
+            else
+                if rn > max_reply_copy then
+                    rn = max_reply_copy
+                end if
+                mut k: u64 = 0
+                while k < rn do
+                    sel4.write_u8(tmp + k, sel4.read_u8(payload + k))
+                    k = k + 1
+                end while
+                -- Write chunk to dst_cap at `off`
+                i = 0
+                while i < dst_len do
+                    sel4.write_u8(payload + i, sel4.read_u8(dst_addr + i))
+                    i = i + 1
+                end while
+                k = 0
+                while k < rn do
+                    sel4.write_u8(payload + dst_len + k, sel4.read_u8(tmp + k))
+                    k = k + 1
+                end while
+                wtag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(dst_len + rn))
+                sel4.syscall_raw(sel4.sys_call, dst_cap, wtag, ipc.op_write, dst_len, rn, off, scratch)
+                if sel4.read_u64(scratch + 16) <> ipc.status_ok then
+                    err = true
+                    done = true
+                else
+                    off = off + rn
+                    if rn < max_reply_copy then
+                        done = true
+                    end if
+                end if
+            end if
+        end if
+    end while
+    if err then
+        ipc.console_write(ipc_buf, cap_console, "cp error\n")
+    else
+        ipc.console_write(ipc_buf, cap_console, "copied ")
+        print_dec(ipc_buf, off)
+        ipc.console_write(ipc_buf, cap_console, " bytes\n")
+    end if
+end shell_cp
 
 -- Parse `<file> <text>` and send `op_write` on `vfs_cap` (appending a trailing LF).
 -- Used by both `write` (`cap_vfs_rw`) and `ro-write` (`cap_vfs_ro`).
@@ -480,7 +631,9 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
     scratch := ipc_buf + sel4.ipc_scratch_offset
 
     if ipc.buf_starts_with(line_buf, line_len, "help") then
-        ipc.console_write(ipc_buf, cap_console, "  ls                      list gefs files\n")
+        ipc.console_write(ipc_buf, cap_console, "  ls [dir]                list gefs files/directories\n")
+        ipc.console_write(ipc_buf, cap_console, "  mkdir <dir>             create hierarchical gefs directory (Kup)\n")
+        ipc.console_write(ipc_buf, cap_console, "  cp <src> <dst>          copy files (/host/<f> <-> gefs multi-block)\n")
         ipc.console_write(ipc_buf, cap_console, "  fsstat                  gefs CoW B-tree generation & telemetry\n")
         ipc.console_write(ipc_buf, cap_console, "  fsgc                    run gefs mark-and-sweep dead-block GC\n")
         ipc.console_write(ipc_buf, cap_console, "  cat <file>              read checksummed file via vfsd\n")
@@ -559,6 +712,34 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
 
     if ipc.buf_starts_with(line_buf, line_len, "wait ") then
         shell_wait_cmd(ipc_buf, line_buf + 5, line_len - 5)
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "mkdir ") then
+        shell_mkdir(ipc_buf, line_buf + 6, line_len - 6)
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "cp ") then
+        shell_cp(ipc_buf, line_buf + 3, line_len - 3)
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "ls ") then
+        dlen := line_len - 3
+        payload := ipc_buf + ipc.payload_offset
+        mut i: u64 = 0
+        while i < dlen do
+            sel4.write_u8(payload + i, sel4.read_u8(line_buf + 3 + i))
+            i = i + 1
+        end while
+        tag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(dlen))
+        sel4.syscall_raw(sel4.sys_call, cap_vfs_rw, tag, ipc.op_list, dlen, 0, 0, scratch)
+        if sel4.read_u64(scratch + 16) == ipc.status_ok then
+            print_ipc_payload(ipc_buf, sel4.read_u64(scratch + 24))
+        else
+            ipc.console_write(ipc_buf, cap_console, "directory not found\n")
+        end if
         return
     end if
 

@@ -46,6 +46,8 @@ dma_off_paddr: u64 = 0xF00
 
 p9_tlopen: u8 = 12
 p9_rlopen: u8 = 13
+p9_tlcreate: u8 = 14
+p9_rlcreate: u8 = 15
 p9_treaddir: u8 = 40
 p9_rreaddir: u8 = 41
 p9_tversion: u8 = 100
@@ -56,6 +58,8 @@ p9_twalk: u8 = 110
 p9_rwalk: u8 = 111
 p9_tread: u8 = 116
 p9_rread: u8 = 117
+p9_twrite: u8 = 118
+p9_rwrite: u8 = 119
 p9_tclunk: u8 = 120
 p9_rclunk: u8 = 121
 
@@ -244,6 +248,8 @@ public app_main: (ipc_buf: u64) -> none =
         recv_bytes := ipc.recv_payload_bytes(sel4.read_u64(scratch + 8))
         op := sel4.read_u64(scratch + 16)
         arg1 := sel4.read_u64(scratch + 24)
+        arg2 := sel4.read_u64(scratch + 32)
+        arg3 := sel4.read_u64(scratch + 40)
         mut rep_st: u64 = ipc.status_invalid_op
         mut rep_mr1: u64 = 0
         mut rep_len: u64 = 2
@@ -299,6 +305,7 @@ public app_main: (ipc_buf: u64) -> none =
 
             if op == ipc.op_read then
                 name_len := arg1
+                off := arg2
                 if name_len == 0 or name_len > 64 or name_len > recv_bytes then
                     rep_st = ipc.status_not_found
                 else
@@ -322,12 +329,12 @@ public app_main: (ipc_buf: u64) -> none =
                             sel4.write_u8(tx + 4, p9_tread)
                             put_u16_le(tx + 5, 1)
                             put_u32_le(tx + 7, 1)
-                            put_u64_le(tx + 11, 0)
-                            put_u32_le(tx + 19, 500)
+                            put_u64_le(tx + 11, off)
+                            put_u32_le(tx + 19, 512)
                             if p9_rpc(dev, dma_paddr, 23) == p9_rread then
                                 mut n := get_u32_le(rx + 7)
-                                if n > 500 then
-                                    n = 500
+                                if n > 512 then
+                                    n = 512
                                 end if
                                 mut k: u64 = 0
                                 while k < n do
@@ -346,6 +353,90 @@ public app_main: (ipc_buf: u64) -> none =
                         p9_clunk(dev, dma_paddr, 1)
                     else
                         rep_st = ipc.status_not_found
+                    end if
+                end if
+            end if
+
+            if op == ipc.op_write then
+                name_len := arg1
+                data_len := arg2
+                off := arg3
+                if name_len == 0 or name_len > 64 or data_len > 512 or (name_len + data_len) > recv_bytes then
+                    rep_st = ipc.status_invalid_op
+                else
+                    mut opened := false
+                    sel4.write_u8(tx + 4, p9_twalk)
+                    put_u16_le(tx + 5, 1)
+                    put_u32_le(tx + 7, 0)
+                    put_u32_le(tx + 11, 1)
+                    put_u16_le(tx + 15, 1)
+                    put_u16_le(tx + 17, name_len)
+                    mut i: u64 = 0
+                    while i < name_len do
+                        sel4.write_u8(tx + 19 + i, sel4.read_u8(payload + i))
+                        i = i + 1
+                    end while
+                    if p9_rpc(dev, dma_paddr, 19 + name_len) == p9_rwalk and get_u16_le(rx + 7) == 1 then
+                        sel4.write_u8(tx + 4, p9_tlopen)
+                        put_u16_le(tx + 5, 1)
+                        put_u32_le(tx + 7, 1)
+                        if off == 0 then
+                            put_u32_le(tx + 11, 513) -- O_WRONLY | O_TRUNC
+                        else
+                            put_u32_le(tx + 11, 1) -- O_WRONLY
+                        end if
+                        if p9_rpc(dev, dma_paddr, 15) == p9_rlopen then
+                            opened = true
+                        else
+                            p9_clunk(dev, dma_paddr, 1)
+                        end if
+                    else
+                        sel4.write_u8(tx + 4, p9_twalk)
+                        put_u16_le(tx + 5, 1)
+                        put_u32_le(tx + 7, 0)
+                        put_u32_le(tx + 11, 1)
+                        put_u16_le(tx + 15, 0)
+                        if p9_rpc(dev, dma_paddr, 17) == p9_rwalk then
+                            sel4.write_u8(tx + 4, p9_tlcreate)
+                            put_u16_le(tx + 5, 1)
+                            put_u32_le(tx + 7, 1)
+                            put_u16_le(tx + 11, name_len)
+                            i = 0
+                            while i < name_len do
+                                sel4.write_u8(tx + 13 + i, sel4.read_u8(payload + i))
+                                i = i + 1
+                            end while
+                            p_end := 13 + name_len
+                            put_u32_le(tx + p_end, 1) -- O_WRONLY
+                            put_u32_le(tx + p_end + 4, 420) -- 0644
+                            put_u32_le(tx + p_end + 8, 0) -- gid 0
+                            if p9_rpc(dev, dma_paddr, p_end + 12) == p9_rlcreate then
+                                opened = true
+                            else
+                                p9_clunk(dev, dma_paddr, 1)
+                            end if
+                        end if
+                    end if
+                    if opened then
+                        sel4.write_u8(tx + 4, p9_twrite)
+                        put_u16_le(tx + 5, 1)
+                        put_u32_le(tx + 7, 1)
+                        put_u64_le(tx + 11, off)
+                        put_u32_le(tx + 19, data_len)
+                        i = 0
+                        while i < data_len do
+                            sel4.write_u8(tx + 23 + i, sel4.read_u8(payload + name_len + i))
+                            i = i + 1
+                        end while
+                        if p9_rpc(dev, dma_paddr, 23 + data_len) == p9_rwrite then
+                            rep_st = ipc.status_ok
+                            rep_mr1 = get_u32_le(rx + 7)
+                        else
+                            rep_st = ipc.status_io_err
+                        end if
+                        p9_clunk(dev, dma_paddr, 1)
+                    else
+                        rep_st = ipc.status_io_err
                     end if
                 end if
             end if

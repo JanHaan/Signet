@@ -106,10 +106,11 @@ Every persistent filesystem state in `vfsd.elf` lives in a **CoW B-tree** backed
 
 | Key Tag | Key | Value | Status & Purpose |
 | :--- | :--- | :--- | :--- |
-| `Kent` (`1`) | `(0, name)` | `(qid, size, data_blk, fnv1a_hash)` | Implemented — file entry + checksummed CoW data block pointer |
-| `Kxattr` (`3`) | `(qid, attr_name)` | Inline `val[<=48 B]` | Implemented — Signet extended attributes (`xattr-set`, `xattr-get`) |
+| `Kent` (`1`) | `(parent_qid, name)` | `(qid, size, kind)` | Implemented — hierarchical file/directory entry |
+| `Kdat` (`2`) | `(file_qid, blk_idx)` | `(pblk, fnv1a_hash)` | Implemented — checksummed 1 KiB CoW data extents (multi-block files up to 8 KiB) |
+| `Kxattr` (`3`) | `(file_qid, attr_name)` | Inline `val[<=48 B]` | Implemented — Signet extended attributes (`xattr-set`, `xattr-get`) |
 | `Ksnap` (`4`) | `(snap_name)` | `(root_blk, gen)` | Implemented — O(1) CoW snapshot (`snap`, `snap-ls`, `snap-cat`, `snap-rollback`) |
-| `Kdat` / `Kup` | `(qid, block_off)` | Multi-block extents / parent links | Planned — hierarchical directories & multi-block files (> 1 KiB) |
+| `Kup` (`5`) | `(dir_qid)` | `(parent_qid, name)` | Implemented — parent directory back-pointer (`..` traversal & `mkdir`) |
 
 ---
 

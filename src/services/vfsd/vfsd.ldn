@@ -1,49 +1,61 @@
---  Signet Isolated Service: `gefs`-Style CoW B-Tree + `Kxattr` + `Ksnap` VFS (`vfsd.elf`).
+--  Signet Isolated Service: `gefs`-Style CoW B-Tree (`Kent` + `Kdat` + `Kxattr` + `Ksnap` + `Kup`) VFS (`vfsd.elf`).
 --
 --  On-disk CoW layout (512-byte blocks on `blkd.elf`, 2048 blocks = 1 MiB):
---    Blocks 0 & 1 : Alternating A/B atomic superblocks (`magic = "GEFSSGN1"`,
+--    Blocks 0 & 1 : Alternating A/B atomic superblocks (`magic = "GEFSSGN2"`,
 --                   `gen`, `root_blk`, `next_qid`, `next_alloc_blk`, `fnv1a_hash`).
---    Blocks 2+    : Copy-on-Write checksummed tree blocks & data blocks (never
---                   overwritten in place; old snapshots remain immutable!).
+--    Blocks 2+    : Copy-on-Write checksummed tree blocks (16 sectors = 8 KiB)
+--                   & 1 KiB data extents (2 sectors each, FNV-1a verified).
 --
---  Unified Tagged KV Tree (`Kent`, `Kdat`, `Kxattr`, `Ksnap`):
---    Cached in `vfs_vaddr` (32 KiB RAM, 8 x 4 KiB pages):
---      +0x0000..+0x0FFF : Active CoW B-tree node (up to 32 tagged KV entries x 128 B):
---                         +0  tag (0=empty, 1=Kent, 3=Kxattr, 4=Ksnap)
---                         +8  qid (file QID for Kent/Kxattr; root_blk for Ksnap)
---                         +16 aux0 (size for Kent; val_len for Kxattr; gen for Ksnap)
---                         +24 aux1 (data_blk for Kent; data_hash for Kent)
---                         +32 aux2 (data_hash for Kent)
+--  Unified Tagged KV Tree (`Kent`, `Kdat`, `Kxattr`, `Ksnap`, `Kup`):
+--    Cached in `vfs_vaddr` (32 KiB RAM, 8 x 4 KiB pages at `0x40000000..0x40007FFF`):
+--      +0x0000..+0x1FFF : Active 8 KiB CoW tree (64 tagged KV entries x 128 B):
+--                         +0  tag (0=empty, 1=Kent, 2=Kdat, 3=Kxattr, 4=Ksnap, 5=Kup)
+--                         +8  qid (node QID for Kent/Kdat/Kxattr/Kup; root_blk for Ksnap)
+--                         +16 aux0 (size for Kent; blk_idx for Kdat; val_len for Kxattr; gen for Ksnap; parent_qid for Kup)
+--                         +24 aux1 (parent_qid for Kent; pblk for Kdat)
+--                         +32 aux2 (kind 0=file/1=dir for Kent; fnv1a_hash for Kdat)
 --                         +40 key_len (u64, <= 32)
---                         +48 key[32] (filename for Kent; attr_name for Kxattr; snap_name for Ksnap)
+--                         +48 key[32]
 --                         +80 val[48] (inline value for Kxattr)
---      +0x1000..+0x1FFF : Superblock & block staging scratch
+--      +0x2000..+0x2FFF : Superblock & 1 KiB data block staging (`data_vaddr` at +0x800)
+--      +0x3000..+0x4FFF : 8 KiB snapshot tree staging (`snap_tree_vaddr`)
+--      +0x5000..+0x5FFF : Mark-and-sweep live-block bitmap (256 B) + GC state + write staging
 import signet/lib/sel4
 import signet/lib/ipc
 
 vfs_vaddr: u64 = 0x40000000
 tree_vaddr: u64 = 0x40000000
-stage_vaddr: u64 = 0x40001000
-sb_a_vaddr: u64 = 0x40001400
-sb_b_vaddr: u64 = 0x40001600
-data_vaddr: u64 = 0x40002000 -- 1024-byte file data staging (2 x 512 B blocks)
-snap_tree_vaddr: u64 = 0x40003000 -- 4 KiB snapshot tree staging (snap-cat, rollback, GC)
-gc_bitmap_vaddr: u64 = 0x40004000 -- 256-byte live-block bitmap (2048 sectors)
-gc_state_vaddr: u64 = 0x40004100 -- +0: cursor, +8: live_blks, +16: last_reclaimed, +24: total_gc_runs
-
-gc_max_sectors: u64 = 2000
+stage_vaddr: u64 = 0x40002000
+sb_a_vaddr: u64 = 0x40002400
+sb_b_vaddr: u64 = 0x40002600
+data_vaddr: u64 = 0x40002800 -- 1024-byte CoW data extent staging (2 x 512 B sectors)
+snap_tree_vaddr: u64 = 0x40003000 -- 8 KiB snapshot tree staging (snap-cat, rollback, GC)
+gc_bitmap_vaddr: u64 = 0x40005000 -- 256-byte live-block bitmap (2048 sectors)
+gc_state_vaddr: u64 = 0x40005100 -- +0: cursor, +8: live_blks, +16: last_reclaimed, +24: gc_runs
+write_tmp_vaddr: u64 = 0x40005800 -- 1024-byte write payload staging
 
 blk_size: u64 = 512
-gefs_magic: u64 = 0x4745465353474E31 -- "GEFSSGN1"
-gefs_tree_blocks: u64 = 8 -- 4 KiB CoW tree root = 8 x 512 B sectors
+extent_size: u64 = 1024 -- 2 sectors per Kdat extent
+max_extents_per_file: u64 = 8 -- up to 8 KiB multi-block files
+max_file_size: u64 = 8192
+max_chunk_bytes: u64 = 800
+gefs_magic: u64 = 0x4745465353474E32 -- "GEFSSGN2"
+gefs_tree_blocks: u64 = 16 -- 8 KiB CoW tree root = 16 x 512 B sectors
+gefs_tree_bytes: u64 = 8192
+gc_max_sectors: u64 = 2000
 
--- KV entry tags (gefs model + Signet Kxattr)
+-- KV entry tags (full gefs model + Signet Kxattr)
 ktag_empty: u64 = 0
-ktag_ent: u64 = 1   -- Kent(0, name) -> (qid, size, data_blk, data_hash)
-ktag_xattr: u64 = 3 -- Kxattr(qid, attr_name) -> inline val[<=48]
+ktag_ent: u64 = 1   -- Kent(parent_qid, name) -> (qid, size, kind)
+ktag_dat: u64 = 2   -- Kdat(file_qid, blk_idx) -> (pblk, fnv1a_hash)
+ktag_xattr: u64 = 3 -- Kxattr(file_qid, attr_name) -> inline val[<=48]
 ktag_snap: u64 = 4  -- Ksnap(snap_name) -> (root_blk, gen)
+ktag_up: u64 = 5    -- Kup(dir_qid) -> (parent_qid, name)
 
-max_kv_entries: u64 = 32
+kind_file: u64 = 0
+kind_dir: u64 = 1
+
+max_kv_entries: u64 = 64
 kv_stride: u64 = 128
 kv_tag: u64 = 0
 kv_qid: u64 = 8
@@ -55,11 +67,13 @@ kv_key: u64 = 48
 kv_val: u64 = 80
 max_key_len: u64 = 32
 max_xattr_val: u64 = 48
-max_file_bytes: u64 = 850
+max_path_len: u64 = 96
 
 cap_ep: u64 = 1
 cap_blk: u64 = 2
 ascii_lf: u8 = 10
+ascii_slash: u8 = 47
+ascii_dot: u8 = 46
 ascii_zero: u8 = 48
 
 -- Wrapping 64-bit multiplication (FNV-1a relies on modulo-2^64 wraparound).
@@ -72,7 +86,7 @@ mul_wrap: (a: u64, b: u64) -> (res: u64) =
     )
 end mul_wrap
 
--- 64-bit FNV-1a checksum for CoW superblocks and data blocks
+-- 64-bit FNV-1a checksum for CoW superblocks and 1 KiB Kdat extents
 fnv1a_64: (addr_val: u64, length: u64) -> (hash: u64) =
     hash = 0xCBF29CE484222325
     prime: u64 = 0x100000001B3
@@ -162,8 +176,6 @@ bmp_mark_range: (start_sec: u64, count: u64) -> none =
     end while
 end bmp_mark_range
 
--- Allocate `count` contiguous free sectors from the live-block bitmap.
--- Never overwrites any block reachable from the active tree or any Ksnap!
 gefs_alloc_blocks: (sb_state: u64, count: u64) -> (blk: u64) =
     mut cur := sel4.read_u64(gc_state_vaddr + 0)
     if cur < 2 or cur >= gc_max_sectors then
@@ -202,21 +214,19 @@ gefs_alloc_blocks: (sb_state: u64, count: u64) -> (blk: u64) =
     blk = 0
 end gefs_alloc_blocks
 
--- Mark all reachable blocks (A/B superblocks, active root + data, and every
--- Ksnap root + data) and count live vs. reclaimed dead blocks.
+-- Mark all reachable blocks (A/B superblocks, active 16-sector root, active Kdat
+-- extents, and every Ksnap root + Ksnap Kdat extents).
 gefs_rebuild_bitmap: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (reclaimed: u64) =
     bmp_clear()
-    bmp_mark_range(0, 2) -- A/B superblocks
+    bmp_mark_range(0, 2)
     active_root := sel4.read_u64(sb_state + 16)
     if active_root >= 2 then
         bmp_mark_range(active_root, gefs_tree_blocks)
     end if
-    -- Mark active Kent data blocks
     mut i: u64 = 0
     while i < max_kv_entries do
         e := tree_vaddr + (i * kv_stride)
-        t := sel4.read_u64(e + kv_tag)
-        if t == ktag_ent then
+        if sel4.read_u64(e + kv_tag) == ktag_dat then
             dblk := sel4.read_u64(e + kv_aux1)
             if dblk >= 2 then
                 bmp_mark_range(dblk, 2)
@@ -224,7 +234,6 @@ gefs_rebuild_bitmap: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (reclaimed:
         end if
         i = i + 1
     end while
-    -- Mark all Ksnap tree roots and their referenced Kent data blocks
     i = 0
     while i < max_kv_entries do
         e := tree_vaddr + (i * kv_stride)
@@ -241,7 +250,7 @@ gefs_rebuild_bitmap: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (reclaimed:
                     mut j: u64 = 0
                     while j < max_kv_entries do
                         se := snap_tree_vaddr + (j * kv_stride)
-                        if sel4.read_u64(se + kv_tag) == ktag_ent then
+                        if sel4.read_u64(se + kv_tag) == ktag_dat then
                             sdblk := sel4.read_u64(se + kv_aux1)
                             if sdblk >= 2 then
                                 bmp_mark_range(sdblk, 2)
@@ -254,7 +263,6 @@ gefs_rebuild_bitmap: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (reclaimed:
         end if
         i = i + 1
     end while
-    -- Count live and dead blocks within [2, next_alloc_blk)
     hi := sel4.read_u64(sb_state + 32)
     mut live: u64 = 0
     mut dead: u64 = 0
@@ -267,14 +275,12 @@ gefs_rebuild_bitmap: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (reclaimed:
         end if
         sec = sec + 1
     end while
-    sel4.write_u64(gc_state_vaddr + 0, 2) -- reset alloc cursor to reclaim low dead blocks!
+    sel4.write_u64(gc_state_vaddr + 0, 2)
     sel4.write_u64(gc_state_vaddr + 8, live)
     sel4.write_u64(gc_state_vaddr + 16, dead)
     reclaimed = dead
 end gefs_rebuild_bitmap
 
--- Atomically commit the current CoW tree to fresh sectors from the bitmap allocator
--- and flip the alternating A/B superblock (`gen & 1` -> sector 0 or 1)!
 gefs_commit: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (ok: bool) =
     if not disk_ok then
         ok = true
@@ -286,7 +292,6 @@ gefs_commit: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (ok: bool) =
         ok = false
         return
     end if
-    -- Write 8-sector CoW tree node to fresh blocks (old root stays intact for snapshots!)
     mut b: u64 = 0
     while b < gefs_tree_blocks do
         if not blk_write(ipc_buf, alloc_blk + b, tree_vaddr + (b * blk_size)) then
@@ -295,30 +300,17 @@ gefs_commit: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (ok: bool) =
         end if
         b = b + 1
     end while
-
-    -- Update in-memory superblock state and write alternating A/B superblock
     sel4.write_u64(sb_state + 0, gefs_magic)
     sel4.write_u64(sb_state + 8, gen)
     sel4.write_u64(sb_state + 16, alloc_blk)
     csum := fnv1a_64(sb_state, 40)
     sel4.write_u64(sb_state + 40, csum)
-
     sb_sec := gen & 1
     ok = blk_write(ipc_buf, sb_sec, sb_state)
 end gefs_commit
 
--- Allocate 2 fresh CoW data sectors from the bitmap allocator, write file bytes, return data_blk
-gefs_write_data_cow: (ipc_buf: u64, sb_state: u64, src: u64, length: u64, disk_ok: bool) -> (data_blk: u64) =
-    mut z: u64 = 0
-    while z < 1024 do
-        sel4.write_u8(data_vaddr + z, u8(0))
-        z = z + 1
-    end while
-    mut i: u64 = 0
-    while i < length and i < max_file_bytes do
-        sel4.write_u8(data_vaddr + i, sel4.read_u8(src + i))
-        i = i + 1
-    end while
+-- Write 1024 bytes currently in `data_vaddr` to 2 fresh CoW sectors.
+gefs_flush_extent_cow: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (data_blk: u64) =
     blk := gefs_alloc_blocks(sb_state, 2)
     if blk == 0 then
         data_blk = 0
@@ -331,7 +323,52 @@ gefs_write_data_cow: (ipc_buf: u64, sb_state: u64, src: u64, length: u64, disk_o
         end if
     end if
     data_blk = blk
-end gefs_write_data_cow
+end gefs_flush_extent_cow
+
+-- ============================================================================
+-- KV Lookups & Hierarchical Path Resolution (`Kent` + `Kdat` + `Kup`)
+-- ============================================================================
+
+kv_find_ent_in: (base: u64, parent_qid: u64, name_addr: u64, name_len: u64) -> (idx: u64) =
+    idx = max_kv_entries
+    mut i: u64 = 0
+    while i < max_kv_entries do
+        e := base + (i * kv_stride)
+        if sel4.read_u64(e + kv_tag) == ktag_ent and sel4.read_u64(e + kv_aux1) == parent_qid then
+            if ipc.mem_eq(name_addr, name_len, e + kv_key, sel4.read_u64(e + kv_klen)) then
+                idx = i
+                return
+            end if
+        end if
+        i = i + 1
+    end while
+end kv_find_ent_in
+
+kv_find_dat_in: (base: u64, file_qid: u64, blk_idx: u64) -> (idx: u64) =
+    idx = max_kv_entries
+    mut i: u64 = 0
+    while i < max_kv_entries do
+        e := base + (i * kv_stride)
+        if sel4.read_u64(e + kv_tag) == ktag_dat and sel4.read_u64(e + kv_qid) == file_qid and sel4.read_u64(e + kv_aux0) == blk_idx then
+            idx = i
+            return
+        end if
+        i = i + 1
+    end while
+end kv_find_dat_in
+
+kv_find_up_parent_in: (base: u64, dir_qid: u64) -> (parent_qid: u64) =
+    parent_qid = 0
+    mut i: u64 = 0
+    while i < max_kv_entries do
+        e := base + (i * kv_stride)
+        if sel4.read_u64(e + kv_tag) == ktag_up and sel4.read_u64(e + kv_qid) == dir_qid then
+            parent_qid = sel4.read_u64(e + kv_aux0)
+            return
+        end if
+        i = i + 1
+    end while
+end kv_find_up_parent_in
 
 kv_find_in: (base: u64, tag: u64, qid: u64, key_addr: u64, key_len: u64) -> (idx: u64) =
     idx = max_kv_entries
@@ -339,7 +376,7 @@ kv_find_in: (base: u64, tag: u64, qid: u64, key_addr: u64, key_len: u64) -> (idx
     while i < max_kv_entries do
         e := base + (i * kv_stride)
         if sel4.read_u64(e + kv_tag) == tag then
-            if tag == ktag_ent or tag == ktag_snap or sel4.read_u64(e + kv_qid) == qid then
+            if tag == ktag_snap or sel4.read_u64(e + kv_qid) == qid then
                 if ipc.mem_eq(key_addr, key_len, e + kv_key, sel4.read_u64(e + kv_klen)) then
                     idx = i
                     return
@@ -349,10 +386,6 @@ kv_find_in: (base: u64, tag: u64, qid: u64, key_addr: u64, key_len: u64) -> (idx
         i = i + 1
     end while
 end kv_find_in
-
-kv_find: (tag: u64, qid: u64, key_addr: u64, key_len: u64) -> (idx: u64) =
-    idx = kv_find_in(tree_vaddr, tag, qid, key_addr, key_len)
-end kv_find
 
 kv_alloc_entry: () -> (idx: u64) =
     idx = max_kv_entries
@@ -366,16 +399,224 @@ kv_alloc_entry: () -> (idx: u64) =
     end while
 end kv_alloc_entry
 
+-- Resolve a slash-separated path (supporting `.` and `..` via `Kup`) in `base`.
+-- Returns the `Kent` entry index, or `max_kv_entries` if not found.
+resolve_path_in: (base: u64, path_addr: u64, path_len: u64) -> (idx: u64) =
+    idx = max_kv_entries
+    mut cur_qid: u64 = 0
+    mut pos: u64 = 0
+    mut last_idx: u64 = max_kv_entries
+    while pos < path_len do
+        while pos < path_len and sel4.read_u8(path_addr + pos) == ascii_slash do
+            pos = pos + 1
+        end while
+        if pos >= path_len then
+            idx = last_idx
+            return
+        end if
+        start := pos
+        while pos < path_len and sel4.read_u8(path_addr + pos) <> ascii_slash do
+            pos = pos + 1
+        end while
+        clen := pos - start
+        if clen == 1 and sel4.read_u8(path_addr + start) == ascii_dot then
+            -- `.` stays in cur_qid
+        else
+            if clen == 2 and sel4.read_u8(path_addr + start) == ascii_dot and sel4.read_u8(path_addr + start + 1) == ascii_dot then
+                cur_qid = kv_find_up_parent_in(base, cur_qid)
+                last_idx = max_kv_entries
+            else
+                found := kv_find_ent_in(base, cur_qid, path_addr + start, clen)
+                if found == max_kv_entries then
+                    idx = max_kv_entries
+                    return
+                end if
+                last_idx = found
+                e := base + (found * kv_stride)
+                if pos < path_len then
+                    -- More components follow: this component must be a directory
+                    if sel4.read_u64(e + kv_aux2) <> kind_dir then
+                        idx = max_kv_entries
+                        return
+                    end if
+                    cur_qid = sel4.read_u64(e + kv_qid)
+                end if
+            end if
+        end if
+    end while
+    idx = last_idx
+end resolve_path_in
+
+-- Resolve the parent directory of a path, returning `(ok, parent_qid, base_start, base_len)`.
+-- Results are written to `out_buf` (+0=ok 0/1, +8=parent_qid, +16=base_start, +24=base_len).
+resolve_parent: (base: u64, path_addr: u64, path_len: u64, out_buf: u64) -> none =
+    sel4.write_u64(out_buf + 0, 0)
+    -- Trim trailing slashes
+    mut eff_len := path_len
+    while eff_len > 0 and sel4.read_u8(path_addr + eff_len - 1) == ascii_slash do
+        eff_len = eff_len - 1
+    end while
+    if eff_len == 0 then
+        return
+    end if
+    -- Find last slash
+    mut last_slash: u64 = eff_len
+    mut i: u64 = 0
+    while i < eff_len do
+        if sel4.read_u8(path_addr + i) == ascii_slash then
+            last_slash = i
+        end if
+        i = i + 1
+    end while
+    mut base_start: u64 = 0
+    mut parent_qid: u64 = 0
+    if last_slash < eff_len then
+        base_start = last_slash + 1
+        if last_slash > 0 then
+            pidx := resolve_path_in(base, path_addr, last_slash)
+            if pidx == max_kv_entries then
+                return
+            end if
+            pe := base + (pidx * kv_stride)
+            if sel4.read_u64(pe + kv_aux2) <> kind_dir then
+                return
+            end if
+            parent_qid = sel4.read_u64(pe + kv_qid)
+        end if
+    end if
+    base_len := eff_len - base_start
+    if base_len == 0 or base_len > max_key_len then
+        return
+    end if
+    sel4.write_u64(out_buf + 0, 1)
+    sel4.write_u64(out_buf + 8, parent_qid)
+    sel4.write_u64(out_buf + 16, base_start)
+    sel4.write_u64(out_buf + 24, base_len)
+end resolve_parent
+
+-- Read up to `max_chunk_bytes` starting at `offset` from file `file_qid` (total `total_size`)
+-- inside `tree_base`, verifying FNV-1a checksum on every `Kdat` extent!
+read_file_chunk: (ipc_buf: u64, tree_base: u64, file_qid: u64, total_size: u64, offset: u64, dst: u64) -> (out_len: u64) =
+    if offset >= total_size then
+        out_len = 0
+        return
+    end if
+    mut to_read := total_size - offset
+    if to_read > max_chunk_bytes then
+        to_read = max_chunk_bytes
+    end if
+    mut copied: u64 = 0
+    mut cur_blk: u64 = 999
+    while copied < to_read do
+        abs_pos := offset + copied
+        bidx := abs_pos / extent_size
+        boff := abs_pos % extent_size
+        if bidx <> cur_blk then
+            didx := kv_find_dat_in(tree_base, file_qid, bidx)
+            if didx == max_kv_entries then
+                out_len = 0xFFFFFFFFFFFFFFFF
+                return
+            end if
+            de := tree_base + (didx * kv_stride)
+            dblk := sel4.read_u64(de + kv_aux1)
+            dhash := sel4.read_u64(de + kv_aux2)
+            if not blk_read(ipc_buf, dblk, data_vaddr) or not blk_read(ipc_buf, dblk + 1, data_vaddr + blk_size) then
+                out_len = 0xFFFFFFFFFFFFFFFF
+                return
+            end if
+            if fnv1a_64(data_vaddr, extent_size) <> dhash then
+                out_len = 0xFFFFFFFFFFFFFFFF
+                return
+            end if
+            cur_blk = bidx
+        end if
+        sel4.write_u8(dst + copied, sel4.read_u8(data_vaddr + boff))
+        copied = copied + 1
+    end while
+    out_len = copied
+end read_file_chunk
+
+-- Write `data_len` bytes from `src` at `offset` into `file_qid`, allocating fresh CoW
+-- 1 KiB `Kdat` extents and updating checksums!
+write_file_chunk: (ipc_buf: u64, sb_state: u64, file_qid: u64, offset: u64, src: u64, data_len: u64, disk_ok: bool) -> (ok: bool) =
+    if (offset + data_len) > max_file_size then
+        ok = false
+        return
+    end if
+    -- If offset == 0, clear old Kdat entries for this file (truncate/overwrite)
+    if offset == 0 then
+        mut i: u64 = 0
+        while i < max_kv_entries do
+            e := tree_vaddr + (i * kv_stride)
+            if sel4.read_u64(e + kv_tag) == ktag_dat and sel4.read_u64(e + kv_qid) == file_qid then
+                sel4.write_u64(e + kv_tag, ktag_empty)
+            end if
+            i = i + 1
+        end while
+    end if
+    if data_len == 0 then
+        ok = true
+        return
+    end if
+    mut written: u64 = 0
+    while written < data_len do
+        abs_pos := offset + written
+        bidx := abs_pos / extent_size
+        boff := abs_pos % extent_size
+        mut chunk := extent_size - boff
+        if chunk > (data_len - written) then
+            chunk = data_len - written
+        end if
+        -- Prepare 1 KiB extent buffer (load existing extent if partial CoW update)
+        mut z: u64 = 0
+        while z < extent_size do
+            sel4.write_u8(data_vaddr + z, u8(0))
+            z = z + 1
+        end while
+        mut didx := kv_find_dat_in(tree_vaddr, file_qid, bidx)
+        if didx < max_kv_entries and (boff > 0 or chunk < extent_size) then
+            old_blk := sel4.read_u64(tree_vaddr + (didx * kv_stride) + kv_aux1)
+            if disk_ok then
+                _ = blk_read(ipc_buf, old_blk, data_vaddr)
+                _ = blk_read(ipc_buf, old_blk + 1, data_vaddr + blk_size)
+            end if
+        end if
+        mut k: u64 = 0
+        while k < chunk do
+            sel4.write_u8(data_vaddr + boff + k, sel4.read_u8(src + written + k))
+            k = k + 1
+        end while
+        new_blk := gefs_flush_extent_cow(ipc_buf, sb_state, disk_ok)
+        if new_blk == 0 then
+            ok = false
+            return
+        end if
+        dhash := fnv1a_64(data_vaddr, extent_size)
+        if didx == max_kv_entries then
+            didx = kv_alloc_entry()
+        end if
+        if didx == max_kv_entries then
+            ok = false
+            return
+        end if
+        de := tree_vaddr + (didx * kv_stride)
+        sel4.write_u64(de + kv_tag, ktag_dat)
+        sel4.write_u64(de + kv_qid, file_qid)
+        sel4.write_u64(de + kv_aux0, bidx)
+        sel4.write_u64(de + kv_aux1, new_blk)
+        sel4.write_u64(de + kv_aux2, dhash)
+        written = written + chunk
+    end while
+    ok = true
+end write_file_chunk
+
 seed_gefs_file: (ipc_buf: u64, sb_state: u64, name: []u8, content: []u8, disk_ok: bool) -> none =
-    tmp := stage_vaddr
     mut i: usize = 0
     while i < lenof content do
-        sel4.write_u8(tmp + u64(i), content[i])
+        sel4.write_u8(write_tmp_vaddr + u64(i), content[i])
         i = i + 1
     end while
     dlen := u64(lenof content)
-    dblk := gefs_write_data_cow(ipc_buf, sb_state, tmp, dlen, disk_ok)
-    dhash := fnv1a_64(data_vaddr, dlen)
     idx := kv_alloc_entry()
     if idx < max_kv_entries then
         qid := sel4.read_u64(sb_state + 24)
@@ -384,14 +625,15 @@ seed_gefs_file: (ipc_buf: u64, sb_state: u64, name: []u8, content: []u8, disk_ok
         sel4.write_u64(e + kv_tag, ktag_ent)
         sel4.write_u64(e + kv_qid, qid)
         sel4.write_u64(e + kv_aux0, dlen)
-        sel4.write_u64(e + kv_aux1, dblk)
-        sel4.write_u64(e + kv_aux2, dhash)
+        sel4.write_u64(e + kv_aux1, 0) -- parent_qid = 0 (root)
+        sel4.write_u64(e + kv_aux2, kind_file)
         sel4.write_u64(e + kv_klen, u64(lenof name))
         mut k: usize = 0
         while k < lenof name do
             sel4.write_u8(e + kv_key + u64(k), name[k])
             k = k + 1
         end while
+        _ = write_file_chunk(ipc_buf, sb_state, qid, 0, write_tmp_vaddr, dlen, disk_ok)
     end if
 end seed_gefs_file
 
@@ -440,13 +682,10 @@ end user_start
 
 link(symbol: "app_main")
 public app_main: (ipc_buf: u64) -> none =
-    -- Active superblock state in `stage_vaddr + 0x200` (512 bytes)
-    --   +0: magic, +8: gen, +16: root_blk, +24: next_qid, +32: next_alloc_blk, +40: checksum
     sb_state := stage_vaddr + 0x200
     mut disk_ok := false
     mut mounted := false
 
-    -- Read both A/B superblocks (sectors 0 & 1) and mount highest valid generation!
     ok_a := blk_read(ipc_buf, 0, sb_a_vaddr)
     ok_b := blk_read(ipc_buf, 1, sb_b_vaddr)
     if ok_a or ok_b then
@@ -485,13 +724,12 @@ public app_main: (ipc_buf: u64) -> none =
     end if
 
     if not mounted then
-        -- Fresh disk: initialize gefs CoW B-tree and seed README.txt + hello.ldn
         bmp_clear()
         bmp_mark_range(0, 2)
         sel4.write_u64(gc_state_vaddr + 0, 2)
         sel4.write_u64(gc_state_vaddr + 24, 0)
         mut z: u64 = 0
-        while z < 4096 do
+        while z < gefs_tree_bytes do
             sel4.write_u64(tree_vaddr + z, 0)
             z = z + 8
         end while
@@ -503,15 +741,13 @@ public app_main: (ipc_buf: u64) -> none =
         sel4.write_u64(sb_state + 0, gefs_magic)
         sel4.write_u64(sb_state + 8, 0)
         sel4.write_u64(sb_state + 16, 2)
-        sel4.write_u64(sb_state + 24, 1) -- next_qid = 1
-        sel4.write_u64(sb_state + 32, 2) -- next_alloc_blk = 2
-        seed_gefs_file(ipc_buf, sb_state, "README.txt", "Welcome to Signet! gefs-style CoW B-tree + Kxattr + Ksnap.\n", disk_ok)
+        sel4.write_u64(sb_state + 24, 1)
+        sel4.write_u64(sb_state + 32, 2)
+        seed_gefs_file(ipc_buf, sb_state, "README.txt", "Welcome to Signet! gefs CoW B-tree (Kent/Kdat/Kxattr/Ksnap/Kup).\n", disk_ok)
         seed_gefs_file(ipc_buf, sb_state, "hello.ldn", "public main: () -> (code: i32) = code = 0 end main\n", disk_ok)
         _ = gefs_commit(ipc_buf, sb_state, disk_ok)
     end if
-    -- Rebuild live-block bitmap on mount/init so CoW allocator has exact reachability
     _ = gefs_rebuild_bitmap(ipc_buf, sb_state, disk_ok)
-    -- Start fresh allocations after high-water mark until explicit GC or wrap
     sel4.write_u64(gc_state_vaddr + 0, sel4.read_u64(sb_state + 32))
 
     scratch := ipc_buf + sel4.ipc_scratch_offset
@@ -526,62 +762,150 @@ public app_main: (ipc_buf: u64) -> none =
         arg3 := sel4.read_u64(scratch + 40)
         mut rep_st: u64 = ipc.status_invalid_op
         mut rep_mr1: u64 = 0
-        mut rep_len: u64 = 2
+        mut rep_mr2: u64 = 0
+        mut rep_len: u64 = 3
 
+        -- OP_LIST: mr1=dir_path_len (0 = root `/`)
         if op == ipc.op_list then
             if (badge & ipc.cap_right_ro) == 0 then
                 rep_st = ipc.status_perm_denied
             else
-                mut out_pos: u64 = 0
-                mut i: u64 = 0
-                while i < max_kv_entries do
-                    e := tree_vaddr + (i * kv_stride)
-                    if sel4.read_u64(e + kv_tag) == ktag_ent then
-                        klen := sel4.read_u64(e + kv_klen)
-                        mut k: u64 = 0
-                        while k < klen and k < max_key_len and out_pos < 860 do
-                            sel4.write_u8(payload + out_pos, sel4.read_u8(e + kv_key + k))
-                            out_pos = out_pos + 1
-                            k = k + 1
-                        end while
-                        sel4.write_u8(payload + out_pos, ascii_lf)
-                        out_pos = out_pos + 1
+                mut target_qid: u64 = 0
+                mut dir_ok := true
+                if arg1 > 0 then
+                    if arg1 > max_path_len or arg1 > recv_bytes then
+                        dir_ok = false
+                    else
+                        didx := resolve_path_in(tree_vaddr, payload, arg1)
+                        if didx < max_kv_entries and sel4.read_u64(tree_vaddr + (didx * kv_stride) + kv_aux2) == kind_dir then
+                            target_qid = sel4.read_u64(tree_vaddr + (didx * kv_stride) + kv_qid)
+                        else
+                            dir_ok = false
+                        end if
                     end if
-                    i = i + 1
-                end while
-                rep_st = ipc.status_ok
-                rep_mr1 = out_pos
-                rep_len = ipc.inline_msg_len(out_pos)
+                end if
+                if dir_ok then
+                    mut out_pos: u64 = 0
+                    mut i: u64 = 0
+                    while i < max_kv_entries do
+                        e := tree_vaddr + (i * kv_stride)
+                        if sel4.read_u64(e + kv_tag) == ktag_ent and sel4.read_u64(e + kv_aux1) == target_qid then
+                            klen := sel4.read_u64(e + kv_klen)
+                            mut k: u64 = 0
+                            while k < klen and k < max_key_len and out_pos < 850 do
+                                sel4.write_u8(payload + out_pos, sel4.read_u8(e + kv_key + k))
+                                out_pos = out_pos + 1
+                                k = k + 1
+                            end while
+                            if sel4.read_u64(e + kv_aux2) == kind_dir then
+                                sel4.write_u8(payload + out_pos, ascii_slash)
+                                out_pos = out_pos + 1
+                            end if
+                            sel4.write_u8(payload + out_pos, ascii_lf)
+                            out_pos = out_pos + 1
+                        end if
+                        i = i + 1
+                    end while
+                    rep_st = ipc.status_ok
+                    rep_mr1 = out_pos
+                    rep_len = ipc.inline_msg_len(out_pos)
+                else
+                    rep_st = ipc.status_not_found
+                end if
             end if
         end if
 
+        -- OP_CREATE (mkdir): mr1=path_len, mr2=kind (1=dir), payload=<path>
+        if op == ipc.op_create then
+            if (badge & ipc.cap_right_wo) == 0 then
+                rep_st = ipc.status_perm_denied
+            else
+                plen := arg1
+                if plen == 0 or plen > max_path_len or plen > recv_bytes then
+                    rep_st = ipc.status_invalid_op
+                else
+                    res_buf := stage_vaddr + 128
+                    resolve_parent(tree_vaddr, payload, plen, res_buf)
+                    if sel4.read_u64(res_buf + 0) == 1 then
+                        pqid := sel4.read_u64(res_buf + 8)
+                        bstart := sel4.read_u64(res_buf + 16)
+                        blen := sel4.read_u64(res_buf + 24)
+                        if kv_find_ent_in(tree_vaddr, pqid, payload + bstart, blen) < max_kv_entries then
+                            rep_st = ipc.status_ok -- already exists
+                        else
+                            eidx := kv_alloc_entry()
+                            if eidx < max_kv_entries then
+                                new_qid := sel4.read_u64(sb_state + 24)
+                                sel4.write_u64(sb_state + 24, new_qid + 1)
+                                e := tree_vaddr + (eidx * kv_stride)
+                                sel4.write_u64(e + kv_tag, ktag_ent)
+                                sel4.write_u64(e + kv_qid, new_qid)
+                                sel4.write_u64(e + kv_aux0, 0)
+                                sel4.write_u64(e + kv_aux1, pqid)
+                                sel4.write_u64(e + kv_aux2, kind_dir)
+                                sel4.write_u64(e + kv_klen, blen)
+                                mut k: u64 = 0
+                                while k < blen do
+                                    sel4.write_u8(e + kv_key + k, sel4.read_u8(payload + bstart + k))
+                                    k = k + 1
+                                end while
+                                -- Insert Kup(new_qid) -> parent_qid back-pointer for `..`
+                                uidx := kv_alloc_entry()
+                                if uidx < max_kv_entries then
+                                    ue := tree_vaddr + (uidx * kv_stride)
+                                    sel4.write_u64(ue + kv_tag, ktag_up)
+                                    sel4.write_u64(ue + kv_qid, new_qid)
+                                    sel4.write_u64(ue + kv_aux0, pqid)
+                                    sel4.write_u64(ue + kv_klen, blen)
+                                    k = 0
+                                    while k < blen do
+                                        sel4.write_u8(ue + kv_key + k, sel4.read_u8(payload + bstart + k))
+                                        k = k + 1
+                                    end while
+                                end if
+                                if gefs_commit(ipc_buf, sb_state, disk_ok) then
+                                    rep_st = ipc.status_ok
+                                    rep_mr1 = new_qid
+                                else
+                                    rep_st = ipc.status_io_err
+                                end if
+                            else
+                                rep_st = ipc.status_invalid_op
+                            end if
+                        end if
+                    else
+                        rep_st = ipc.status_not_found
+                    end if
+                end if
+            end if
+        end if
+
+        -- OP_READ: mr1=path_len, mr2=offset, payload=<path> -> mr1=bytes_read, mr2=total_size
         if op == ipc.op_read then
             if (badge & ipc.cap_right_ro) == 0 then
                 rep_st = ipc.status_perm_denied
             else
-                name_len := arg1
-                if name_len == 0 or name_len > max_key_len or name_len > recv_bytes then
+                plen := arg1
+                off := arg2
+                if plen == 0 or plen > max_path_len or plen > recv_bytes then
                     rep_st = ipc.status_not_found
                 else
-                    idx := kv_find(ktag_ent, 0, payload, name_len)
-                    if idx < max_kv_entries then
+                    idx := resolve_path_in(tree_vaddr, payload, plen)
+                    if idx < max_kv_entries and sel4.read_u64(tree_vaddr + (idx * kv_stride) + kv_aux2) == kind_file then
                         e := tree_vaddr + (idx * kv_stride)
-                        dlen := sel4.read_u64(e + kv_aux0)
-                        dblk := sel4.read_u64(e + kv_aux1)
-                        dhash := sel4.read_u64(e + kv_aux2)
-                        if blk_read(ipc_buf, dblk, data_vaddr) and blk_read(ipc_buf, dblk + 1, data_vaddr + blk_size) then
-                            if fnv1a_64(data_vaddr, dlen) == dhash then
-                                mut k: u64 = 0
-                                while k < dlen and k < max_file_bytes do
-                                    sel4.write_u8(payload + k, sel4.read_u8(data_vaddr + k))
-                                    k = k + 1
-                                end while
-                                rep_st = ipc.status_ok
-                                rep_mr1 = k
-                                rep_len = ipc.inline_msg_len(k)
-                            else
-                                rep_st = ipc.status_io_err
-                            end if
+                        fqid := sel4.read_u64(e + kv_qid)
+                        fsize := sel4.read_u64(e + kv_aux0)
+                        n := read_file_chunk(ipc_buf, tree_vaddr, fqid, fsize, off, write_tmp_vaddr)
+                        if n <> 0xFFFFFFFFFFFFFFFF then
+                            mut k: u64 = 0
+                            while k < n do
+                                sel4.write_u8(payload + k, sel4.read_u8(write_tmp_vaddr + k))
+                                k = k + 1
+                            end while
+                            rep_st = ipc.status_ok
+                            rep_mr1 = n
+                            rep_mr2 = fsize
+                            rep_len = ipc.inline_msg_len(n)
                         else
                             rep_st = ipc.status_io_err
                         end if
@@ -592,71 +916,92 @@ public app_main: (ipc_buf: u64) -> none =
             end if
         end if
 
+        -- OP_WRITE: mr1=path_len, mr2=data_len, mr3=offset, payload=<path><data>
         if op == ipc.op_write then
             if (badge & ipc.cap_right_wo) == 0 then
                 rep_st = ipc.status_perm_denied
             else
-                name_len := arg1
-                data_len := arg2
-                if name_len == 0 or name_len > max_key_len or data_len > max_file_bytes or (name_len + data_len) > recv_bytes then
+                plen := arg1
+                dlen := arg2
+                off := arg3
+                if plen == 0 or plen > max_path_len or dlen > max_chunk_bytes or (plen + dlen) > recv_bytes or (off + dlen) > max_file_size then
                     rep_st = ipc.status_invalid_op
                 else
-                    -- Copy name & data out of payload before calling blkd (which reuses payload)
-                    name_tmp := stage_vaddr
-                    data_tmp := stage_vaddr + 64
+                    path_tmp := stage_vaddr
                     mut i: u64 = 0
-                    while i < name_len do
-                        sel4.write_u8(name_tmp + i, sel4.read_u8(payload + i))
+                    while i < plen do
+                        sel4.write_u8(path_tmp + i, sel4.read_u8(payload + i))
                         i = i + 1
                     end while
                     i = 0
-                    while i < data_len do
-                        sel4.write_u8(data_tmp + i, sel4.read_u8(payload + name_len + i))
+                    while i < dlen do
+                        sel4.write_u8(write_tmp_vaddr + i, sel4.read_u8(payload + plen + i))
                         i = i + 1
                     end while
-
-                    mut idx := kv_find(ktag_ent, 0, name_tmp, name_len)
-                    mut qid: u64 = 0
-                    if idx < max_kv_entries then
-                        qid = sel4.read_u64(tree_vaddr + (idx * kv_stride) + kv_qid)
-                    else
-                        idx = kv_alloc_entry()
-                        qid = sel4.read_u64(sb_state + 24)
-                        sel4.write_u64(sb_state + 24, qid + 1)
-                    end if
-                    if idx < max_kv_entries then
-                        dblk := gefs_write_data_cow(ipc_buf, sb_state, data_tmp, data_len, disk_ok)
-                        if dblk <> 0 then
-                            dhash := fnv1a_64(data_vaddr, data_len)
+                    res_buf := stage_vaddr + 128
+                    resolve_parent(tree_vaddr, path_tmp, plen, res_buf)
+                    if sel4.read_u64(res_buf + 0) == 1 then
+                        pqid := sel4.read_u64(res_buf + 8)
+                        bstart := sel4.read_u64(res_buf + 16)
+                        blen := sel4.read_u64(res_buf + 24)
+                        mut idx := kv_find_ent_in(tree_vaddr, pqid, path_tmp + bstart, blen)
+                        mut qid: u64 = 0
+                        mut old_size: u64 = 0
+                        mut is_dir := false
+                        if idx < max_kv_entries then
                             e := tree_vaddr + (idx * kv_stride)
-                            sel4.write_u64(e + kv_tag, ktag_ent)
-                            sel4.write_u64(e + kv_qid, qid)
-                            sel4.write_u64(e + kv_aux0, data_len)
-                            sel4.write_u64(e + kv_aux1, dblk)
-                            sel4.write_u64(e + kv_aux2, dhash)
-                            sel4.write_u64(e + kv_klen, name_len)
-                            mut k: u64 = 0
-                            while k < name_len do
-                                sel4.write_u8(e + kv_key + k, sel4.read_u8(name_tmp + k))
-                                k = k + 1
-                            end while
-                            if gefs_commit(ipc_buf, sb_state, disk_ok) then
-                                rep_st = ipc.status_ok
-                                rep_mr1 = data_len
+                            if sel4.read_u64(e + kv_aux2) == kind_dir then
+                                is_dir = true
+                            end if
+                            qid = sel4.read_u64(e + kv_qid)
+                            old_size = sel4.read_u64(e + kv_aux0)
+                        else
+                            idx = kv_alloc_entry()
+                            if idx < max_kv_entries then
+                                sel4.write_u64(tree_vaddr + (idx * kv_stride) + kv_tag, ktag_ent)
+                            end if
+                            qid = sel4.read_u64(sb_state + 24)
+                            sel4.write_u64(sb_state + 24, qid + 1)
+                        end if
+                        if (not is_dir) and idx < max_kv_entries then
+                            if write_file_chunk(ipc_buf, sb_state, qid, off, write_tmp_vaddr, dlen, disk_ok) then
+                                mut new_size := off + dlen
+                                if off > 0 and old_size > new_size then
+                                    new_size = old_size
+                                end if
+                                e := tree_vaddr + (idx * kv_stride)
+                                sel4.write_u64(e + kv_tag, ktag_ent)
+                                sel4.write_u64(e + kv_qid, qid)
+                                sel4.write_u64(e + kv_aux0, new_size)
+                                sel4.write_u64(e + kv_aux1, pqid)
+                                sel4.write_u64(e + kv_aux2, kind_file)
+                                sel4.write_u64(e + kv_klen, blen)
+                                mut k: u64 = 0
+                                while k < blen do
+                                    sel4.write_u8(e + kv_key + k, sel4.read_u8(path_tmp + bstart + k))
+                                    k = k + 1
+                                end while
+                                if gefs_commit(ipc_buf, sb_state, disk_ok) then
+                                    rep_st = ipc.status_ok
+                                    rep_mr1 = dlen
+                                    rep_mr2 = new_size
+                                else
+                                    rep_st = ipc.status_io_err
+                                end if
                             else
                                 rep_st = ipc.status_io_err
                             end if
                         else
-                            rep_st = ipc.status_io_err
+                            rep_st = ipc.status_invalid_op
                         end if
                     else
-                        rep_st = ipc.status_invalid_op
+                        rep_st = ipc.status_not_found
                     end if
                 end if
             end if
         end if
 
-        -- OP_SETXATTR: mr1=file_len, mr2=key_len, mr3=val_len, payload=<file><key><val>
+        -- OP_SETXATTR: mr1=path_len, mr2=key_len, mr3=val_len, payload=<path><key><val>
         if op == ipc.op_setxattr then
             if (badge & ipc.cap_right_wo) == 0 then
                 rep_st = ipc.status_perm_denied
@@ -664,13 +1009,13 @@ public app_main: (ipc_buf: u64) -> none =
                 flen := arg1
                 klen := arg2
                 vlen := arg3
-                if flen == 0 or flen > max_key_len or klen == 0 or klen > max_key_len or vlen > max_xattr_val or (flen + klen + vlen) > recv_bytes then
+                if flen == 0 or flen > max_path_len or klen == 0 or klen > max_key_len or vlen > max_xattr_val or (flen + klen + vlen) > recv_bytes then
                     rep_st = ipc.status_invalid_op
                 else
-                    fidx := kv_find(ktag_ent, 0, payload, flen)
+                    fidx := resolve_path_in(tree_vaddr, payload, flen)
                     if fidx < max_kv_entries then
                         fqid := sel4.read_u64(tree_vaddr + (fidx * kv_stride) + kv_qid)
-                        mut xidx := kv_find(ktag_xattr, fqid, payload + flen, klen)
+                        mut xidx := kv_find_in(tree_vaddr, ktag_xattr, fqid, payload + flen, klen)
                         if xidx == max_kv_entries then
                             xidx = kv_alloc_entry()
                         end if
@@ -704,20 +1049,20 @@ public app_main: (ipc_buf: u64) -> none =
             end if
         end if
 
-        -- OP_GETXATTR: mr1=file_len, mr2=key_len, payload=<file><key>
+        -- OP_GETXATTR: mr1=path_len, mr2=key_len, payload=<path><key>
         if op == ipc.op_getxattr then
             if (badge & ipc.cap_right_ro) == 0 then
                 rep_st = ipc.status_perm_denied
             else
                 flen := arg1
                 klen := arg2
-                if flen == 0 or flen > max_key_len or klen == 0 or klen > max_key_len or (flen + klen) > recv_bytes then
+                if flen == 0 or flen > max_path_len or klen == 0 or klen > max_key_len or (flen + klen) > recv_bytes then
                     rep_st = ipc.status_not_found
                 else
-                    fidx := kv_find(ktag_ent, 0, payload, flen)
+                    fidx := resolve_path_in(tree_vaddr, payload, flen)
                     if fidx < max_kv_entries then
                         fqid := sel4.read_u64(tree_vaddr + (fidx * kv_stride) + kv_qid)
-                        xidx := kv_find(ktag_xattr, fqid, payload + flen, klen)
+                        xidx := kv_find_in(tree_vaddr, ktag_xattr, fqid, payload + flen, klen)
                         if xidx < max_kv_entries then
                             xe := tree_vaddr + (xidx * kv_stride)
                             vlen := sel4.read_u64(xe + kv_aux0)
@@ -739,7 +1084,7 @@ public app_main: (ipc_buf: u64) -> none =
             end if
         end if
 
-        -- OP_SNAP: mr1=snap_name_len, payload=<snap_name> -> O(1) CoW snapshot!
+        -- OP_SNAP: mr1=snap_name_len, payload=<snap_name>
         if op == ipc.op_snap then
             if (badge & ipc.cap_right_wo) == 0 then
                 rep_st = ipc.status_perm_denied
@@ -748,15 +1093,15 @@ public app_main: (ipc_buf: u64) -> none =
                 if slen == 0 or slen > max_key_len or slen > recv_bytes then
                     rep_st = ipc.status_invalid_op
                 else
-                    mut sidx := kv_find(ktag_snap, 0, payload, slen)
+                    mut sidx := kv_find_in(tree_vaddr, ktag_snap, 0, payload, slen)
                     if sidx == max_kv_entries then
                         sidx = kv_alloc_entry()
                     end if
                     if sidx < max_kv_entries then
                         se := tree_vaddr + (sidx * kv_stride)
                         sel4.write_u64(se + kv_tag, ktag_snap)
-                        sel4.write_u64(se + kv_qid, sel4.read_u64(sb_state + 16)) -- snapshot root_blk
-                        sel4.write_u64(se + kv_aux0, sel4.read_u64(sb_state + 8)) -- snapshot gen
+                        sel4.write_u64(se + kv_qid, sel4.read_u64(sb_state + 16))
+                        sel4.write_u64(se + kv_aux0, sel4.read_u64(sb_state + 8))
                         sel4.write_u64(se + kv_klen, slen)
                         mut i: u64 = 0
                         while i < slen do
@@ -774,7 +1119,7 @@ public app_main: (ipc_buf: u64) -> none =
             end if
         end if
 
-        -- OP_SNAP_LS: list all Ksnap entries (`<name> (gen=<G>, root=<B>)\n`)
+        -- OP_SNAP_LS
         if op == ipc.op_snap_ls then
             if (badge & ipc.cap_right_ro) == 0 then
                 rep_st = ipc.status_perm_denied
@@ -808,22 +1153,20 @@ public app_main: (ipc_buf: u64) -> none =
             end if
         end if
 
-        -- OP_SNAP_READ: mr1=snap_len, mr2=file_len, payload=<snap><file>
-        -- Loads the immutable snapshot CoW tree into `snap_tree_vaddr`, resolves `<file>`,
-        -- reads its CoW data blocks, and verifies FNV-1a checksum!
+        -- OP_SNAP_READ: mr1=snap_len, mr2=path_len, mr3=offset, payload=<snap><path>
         if op == ipc.op_snap_read then
             if (badge & ipc.cap_right_ro) == 0 then
                 rep_st = ipc.status_perm_denied
             else
                 slen := arg1
                 flen := arg2
-                if slen == 0 or slen > max_key_len or flen == 0 or flen > max_key_len or (slen + flen) > recv_bytes then
+                off := arg3
+                if slen == 0 or slen > max_key_len or flen == 0 or flen > max_path_len or (slen + flen) > recv_bytes then
                     rep_st = ipc.status_invalid_op
                 else
-                    sidx := kv_find(ktag_snap, 0, payload, slen)
+                    sidx := kv_find_in(tree_vaddr, ktag_snap, 0, payload, slen)
                     if sidx < max_kv_entries then
                         sroot := sel4.read_u64(tree_vaddr + (sidx * kv_stride) + kv_qid)
-                        -- Copy filename out of payload before blk_read overwrites payload
                         fname_tmp := stage_vaddr
                         mut i: u64 = 0
                         while i < flen do
@@ -839,25 +1182,22 @@ public app_main: (ipc_buf: u64) -> none =
                             b = b + 1
                         end while
                         if read_ok then
-                            fidx := kv_find_in(snap_tree_vaddr, ktag_ent, 0, fname_tmp, flen)
-                            if fidx < max_kv_entries then
+                            fidx := resolve_path_in(snap_tree_vaddr, fname_tmp, flen)
+                            if fidx < max_kv_entries and sel4.read_u64(snap_tree_vaddr + (fidx * kv_stride) + kv_aux2) == kind_file then
                                 fe := snap_tree_vaddr + (fidx * kv_stride)
-                                dlen := sel4.read_u64(fe + kv_aux0)
-                                dblk := sel4.read_u64(fe + kv_aux1)
-                                dhash := sel4.read_u64(fe + kv_aux2)
-                                if blk_read(ipc_buf, dblk, data_vaddr) and blk_read(ipc_buf, dblk + 1, data_vaddr + blk_size) then
-                                    if fnv1a_64(data_vaddr, dlen) == dhash then
-                                        mut k: u64 = 0
-                                        while k < dlen and k < max_file_bytes do
-                                            sel4.write_u8(payload + k, sel4.read_u8(data_vaddr + k))
-                                            k = k + 1
-                                        end while
-                                        rep_st = ipc.status_ok
-                                        rep_mr1 = k
-                                        rep_len = ipc.inline_msg_len(k)
-                                    else
-                                        rep_st = ipc.status_io_err
-                                    end if
+                                fqid := sel4.read_u64(fe + kv_qid)
+                                fsize := sel4.read_u64(fe + kv_aux0)
+                                n := read_file_chunk(ipc_buf, snap_tree_vaddr, fqid, fsize, off, write_tmp_vaddr)
+                                if n <> 0xFFFFFFFFFFFFFFFF then
+                                    mut k: u64 = 0
+                                    while k < n do
+                                        sel4.write_u8(payload + k, sel4.read_u8(write_tmp_vaddr + k))
+                                        k = k + 1
+                                    end while
+                                    rep_st = ipc.status_ok
+                                    rep_mr1 = n
+                                    rep_mr2 = fsize
+                                    rep_len = ipc.inline_msg_len(n)
                                 else
                                     rep_st = ipc.status_io_err
                                 end if
@@ -875,7 +1215,6 @@ public app_main: (ipc_buf: u64) -> none =
         end if
 
         -- OP_SNAP_ROLLBACK: mr1=snap_len, payload=<snap_name>
-        -- Restores the snapshot's CoW tree (preserving existing Ksnap entries) and commits!
         if op == ipc.op_snap_rollback then
             if (badge & ipc.cap_right_wo) == 0 then
                 rep_st = ipc.status_perm_denied
@@ -884,7 +1223,7 @@ public app_main: (ipc_buf: u64) -> none =
                 if slen == 0 or slen > max_key_len or slen > recv_bytes then
                     rep_st = ipc.status_invalid_op
                 else
-                    sidx := kv_find(ktag_snap, 0, payload, slen)
+                    sidx := kv_find_in(tree_vaddr, ktag_snap, 0, payload, slen)
                     if sidx < max_kv_entries then
                         sroot := sel4.read_u64(tree_vaddr + (sidx * kv_stride) + kv_qid)
                         mut read_ok := true
@@ -896,7 +1235,6 @@ public app_main: (ipc_buf: u64) -> none =
                             b = b + 1
                         end while
                         if read_ok then
-                            -- Copy current Ksnap entries into snap_tree_vaddr if not already present
                             mut i: u64 = 0
                             while i < max_kv_entries do
                                 ce := tree_vaddr + (i * kv_stride)
@@ -919,9 +1257,8 @@ public app_main: (ipc_buf: u64) -> none =
                                 end if
                                 i = i + 1
                             end while
-                            -- Replace active tree with restored snapshot tree and commit atomically
                             mut z: u64 = 0
-                            while z < 4096 do
+                            while z < gefs_tree_bytes do
                                 sel4.write_u64(tree_vaddr + z, sel4.read_u64(snap_tree_vaddr + z))
                                 z = z + 8
                             end while
@@ -941,7 +1278,7 @@ public app_main: (ipc_buf: u64) -> none =
             end if
         end if
 
-        -- OP_GC: mark-and-sweep dead-block GC across active tree + all Ksnap roots
+        -- OP_GC
         if op == ipc.op_gc then
             if (badge & ipc.cap_right_wo) == 0 then
                 rep_st = ipc.status_perm_denied
@@ -960,27 +1297,35 @@ public app_main: (ipc_buf: u64) -> none =
             end if
         end if
 
-        -- OP_STAT: return live gefs CoW B-tree telemetry
+        -- OP_STAT
         if op == ipc.op_stat then
-            mut n_files: u64 = 0
-            mut n_xattrs: u64 = 0
-            mut n_snaps: u64 = 0
+            mut n_ent: u64 = 0
+            mut n_dat: u64 = 0
+            mut n_xattr: u64 = 0
+            mut n_snap: u64 = 0
+            mut n_up: u64 = 0
             mut i: u64 = 0
             while i < max_kv_entries do
                 t := sel4.read_u64(tree_vaddr + (i * kv_stride) + kv_tag)
                 if t == ktag_ent then
-                    n_files = n_files + 1
+                    n_ent = n_ent + 1
+                end if
+                if t == ktag_dat then
+                    n_dat = n_dat + 1
                 end if
                 if t == ktag_xattr then
-                    n_xattrs = n_xattrs + 1
+                    n_xattr = n_xattr + 1
                 end if
                 if t == ktag_snap then
-                    n_snaps = n_snaps + 1
+                    n_snap = n_snap + 1
+                end if
+                if t == ktag_up then
+                    n_up = n_up + 1
                 end if
                 i = i + 1
             end while
             mut pos: u64 = 0
-            pos = append_str(payload, pos, "Signet gefs CoW B-tree (A/B superblock + FNV-1a checksums):\n  Generation:   ")
+            pos = append_str(payload, pos, "Signet gefs CoW B-tree (Kent/Kdat/Kxattr/Ksnap/Kup):\n  Generation:   ")
             pos = append_dec(payload, pos, sel4.read_u64(sb_state + 8))
             pos = append_str(payload, pos, "\n  CoW root blk: ")
             pos = append_dec(payload, pos, sel4.read_u64(sb_state + 16))
@@ -988,13 +1333,17 @@ public app_main: (ipc_buf: u64) -> none =
             pos = append_dec(payload, pos, sel4.read_u64(sb_state + 32))
             pos = append_str(payload, pos, "\n  Alloc cursor: ")
             pos = append_dec(payload, pos, sel4.read_u64(gc_state_vaddr + 0))
-            pos = append_str(payload, pos, "\n  Kent files:   ")
-            pos = append_dec(payload, pos, n_files)
+            pos = append_str(payload, pos, "\n  Kent / Kup:   ")
+            pos = append_dec(payload, pos, n_ent)
+            pos = append_str(payload, pos, " / ")
+            pos = append_dec(payload, pos, n_up)
+            pos = append_str(payload, pos, "\n  Kdat extents: ")
+            pos = append_dec(payload, pos, n_dat)
             pos = append_str(payload, pos, "\n  Kxattrs:      ")
-            pos = append_dec(payload, pos, n_xattrs)
-            pos = append_str(payload, pos, "\n  Ksnaps:       ")
-            pos = append_dec(payload, pos, n_snaps)
-            pos = append_str(payload, pos, "\n  GC runs:      ")
+            pos = append_dec(payload, pos, n_xattr)
+            pos = append_str(payload, pos, "\n  Ksnaps / GC:  ")
+            pos = append_dec(payload, pos, n_snap)
+            pos = append_str(payload, pos, " / ")
             pos = append_dec(payload, pos, sel4.read_u64(gc_state_vaddr + 24))
             pos = append_str(payload, pos, "\n")
             rep_st = ipc.status_ok
@@ -1003,7 +1352,7 @@ public app_main: (ipc_buf: u64) -> none =
         end if
 
         reply_tag := sel4.msg_info_new(0, 0, 0, rep_len)
-        sel4.syscall_raw(sel4.sys_reply_recv, cap_ep, reply_tag, rep_st, rep_mr1, 0, 0, scratch)
+        sel4.syscall_raw(sel4.sys_reply_recv, cap_ep, reply_tag, rep_st, rep_mr1, rep_mr2, 0, scratch)
     end while
 end app_main
 
