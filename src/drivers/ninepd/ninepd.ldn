@@ -64,6 +64,9 @@ p9_tclunk: u8 = 120
 p9_rclunk: u8 = 121
 
 cap_ep: u64 = 1
+cap_irq: u64 = 2
+cap_irq_ntfn: u64 = 3
+ipc_buf_vaddr: u64 = 0x10000000
 ascii_lf: u8 = 10
 
 -- Alignment-safe little-endian byte helpers for 9P wire framing on Device memory
@@ -161,15 +164,22 @@ p9_rpc: (dev: u64, dma_paddr: u64, tx_len: u64) -> (rx_type: u8) =
     sel4.dsb_sy()
     sel4.mmio_write_u32(dev + virtio_reg_queue_notify, 0)
 
-    mut spins: u64 = 0
-    while sel4.read_u16(dma_vaddr + dma_off_used + 2) == prev_used and spins < 10000000 do
+    irq_scratch := ipc_buf_vaddr + 0x840
+    while sel4.read_u16(dma_vaddr + dma_off_used + 2) == prev_used do
+        -- Block at 0% CPU on the VirtIO-9P IRQ Notification (preserves `tcbCaller`!)
+        sel4.syscall_raw(sel4.sys_recv, cap_irq_ntfn, 0, 0, 0, 0, 0, irq_scratch)
+        isr := sel4.mmio_read_u32(dev + virtio_reg_isr)
+        if isr <> 0 then
+            sel4.mmio_write_u32(dev + virtio_reg_isr_ack, isr)
+        end if
+        _ = sel4.irq_handler_ack(ipc_buf_vaddr, cap_irq)
         sel4.dsb_sy()
-        spins = spins + 1
     end while
     sel4.dsb_sy()
-    isr := sel4.mmio_read_u32(dev + virtio_reg_isr)
-    if isr <> 0 then
-        sel4.mmio_write_u32(dev + virtio_reg_isr_ack, isr)
+    isr_fin := sel4.mmio_read_u32(dev + virtio_reg_isr)
+    if isr_fin <> 0 then
+        sel4.mmio_write_u32(dev + virtio_reg_isr_ack, isr_fin)
+        _ = sel4.irq_handler_ack(ipc_buf_vaddr, cap_irq)
     end if
     if sel4.read_u16(dma_vaddr + dma_off_used + 2) <> prev_used then
         rx_type = sel4.read_u8(dma_vaddr + dma_off_rx + 4)
@@ -234,6 +244,7 @@ public app_main: (ipc_buf: u64) -> none =
     mut ready := false
     if dev <> 0 then
         if virtio_9p_init(dev, dma_paddr) then
+            _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
             ready = p9_handshake(dev, dma_paddr)
         end if
     end if

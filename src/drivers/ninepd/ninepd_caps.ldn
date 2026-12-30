@@ -1,9 +1,13 @@
 -- Declarative `.signet.caps` manifest for `9pd.elf` (isolated VirtIO-9P driver).
 --   slot 1 = SERVICE_EP (receive-only `ninep_ep`)
+--   slot 2 = IRQ        (VirtIO-9P SPI `IRQHandler`)
+--   slot 3 = IRQ_NTFN   (receive-only `Notification` bound to VirtIO-9P SPI IRQ)
 link(symbol: "signet_caps_manifest")
-public signet_caps_manifest: [8]u32 = [
-    0x434E4753, 1, 1, 0,
-    1, 6, 1, 0
+public signet_caps_manifest: [16]u32 = [
+    0x434E4753, 1, 3, 0,
+    1, 6, 1, 0,
+    2, 7, 1, 0,
+    3, 10, 1, 0
 ]
 
 public main: () -> (code: i32) =

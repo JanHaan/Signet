@@ -24,6 +24,7 @@ virtio_vaddr: u64 = 0x31000000
 virtio_pages: u64 = 4
 virtio_irq_base: u64 = 48 -- GIC SPI 16 (slot 0 = IRQ 48, slot S = 48 + S)
 blk_irq_badge: u64 = 0x200
+ninep_irq_badge: u64 = 0x400
 dma_vaddr: u64 = 0x32000000
 dma_off_paddr: u64 = 0xF00
 blk_sring_vaddr: u64 = 0x33000000
@@ -736,12 +737,25 @@ public root_main: (bi: u64) -> none =
         check_err("resume_blkd", sel4.tcb_resume(ipc_buf, t_blk))
         ipc.console_write(ipc_buf, uart_ep, "[blkd.elf] isolated virtio-blk + sring + IRQ driver online.\n")
 
-        t_9p := load_elf_manifest(st, ninepd_elf, ninep_ep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+        ninep_slot := find_virtio_slot(st, virtio_caps_buf, u32(9))
+        mut ninep_irq: u64 = 0
+        mut ninep_ntfn: u64 = 0
+        if ninep_slot < 32 then
+            ninep_irq = alloc_slot(st)
+            check_err("irq_get_9p", sel4.irq_control_get(ipc_buf, virtio_irq_base + ninep_slot, sel4.cap_init_cnode, ninep_irq, sel4.cspace_depth_root))
+            ninep_ntfn = alloc_object(st, sel4.obj_notification, sel4.obj_notification_bits)
+            ninep_ntfn_badged := alloc_slot(st)
+            check_err("mint_9p_ntfn", sel4.cnode_mint(ipc_buf, sel4.cap_init_cnode, ninep_ntfn_badged, sel4.cspace_depth_root, sel4.cap_init_cnode, ninep_ntfn, sel4.cspace_depth_root, sel4.rights_all, ninep_irq_badge))
+            check_err("irq_set_9p", sel4.irq_handler_set_notification(ipc_buf, ninep_irq, ninep_ntfn_badged))
+        end if
+        sel4.write_u64(st + st_irq_ntfn, ninep_ntfn)
+        t_9p := load_elf_manifest(st, ninepd_elf, ninep_ep, ninep_irq, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+        sel4.write_u64(st + st_irq_ntfn, 0)
         ninep_vs := sel4.read_u64(st + st_last_vspace)
         map_device_copies_to_vspace(st, ninep_vs, virtio_caps_buf, virtio_pages, virtio_vaddr)
         _ = alloc_dma_for_vspace(st, bi, ninep_vs)
         check_err("resume_9pd", sel4.tcb_resume(ipc_buf, t_9p))
-        ipc.console_write(ipc_buf, uart_ep, "[9pd.elf] isolated virtio-9p driver (/host) online.\n")
+        ipc.console_write(ipc_buf, uart_ep, "[9pd.elf] isolated virtio-9p + IRQ driver (/host) online.\n")
     end if
 
     -- 3. Boot standalone `vfsd.elf` (`gefs`-style CoW B-tree + `Kxattr` + `Ksnap` + `sring`)
