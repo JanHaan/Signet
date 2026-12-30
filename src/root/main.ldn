@@ -554,12 +554,83 @@ vfs_seed_file: (slot_idx: u64, name: []u8, content: []u8) -> none =
     end while
 end vfs_seed_file
 
+vfs_blk_read_sector: (ipc_buf: u64, sector: u64, dst_addr: u64) -> (ok: bool) =
+    scratch := ipc_buf + 0x800
+    payload := ipc_buf + 40
+    tag := msg_info_new(0, 0, 0, 3)
+    sel4_syscall_raw(sys_call, 2, tag, op_read, sector, 512, 0, scratch)
+    st := read_u64(scratch + 16)
+    if st == status_ok then
+        mut i: u64 = 0
+        while i < 512 do
+            write_u8(dst_addr + i, read_u8(payload + i))
+            i = i + 1
+        end while
+        ok = true
+    else
+        ok = false
+    end if
+end vfs_blk_read_sector
+
+vfs_blk_write_sector: (ipc_buf: u64, sector: u64, src_addr: u64) -> (ok: bool) =
+    scratch := ipc_buf + 0x800
+    payload := ipc_buf + 40
+    mut i: u64 = 0
+    while i < 512 do
+        write_u8(payload + i, read_u8(src_addr + i))
+        i = i + 1
+    end while
+    tag := msg_info_new(0, 0, 0, 4 + 64) -- 512 bytes = 64 words
+    sel4_syscall_raw(sys_call, 2, tag, op_write, sector, 512, 0, scratch)
+    ok = read_u64(scratch + 16) == status_ok
+end vfs_blk_write_sector
+
+vfs_flush_slot: (ipc_buf: u64, slot_idx: u64) -> none =
+    base := vfs_vaddr + (slot_idx * 1024)
+    sec0 := 1 + (slot_idx * 2)
+    _ = vfs_blk_write_sector(ipc_buf, sec0, base)
+    _ = vfs_blk_write_sector(ipc_buf, sec0 + 1, base + 512)
+end vfs_flush_slot
+
 link(symbol: "vfsd_entry")
 public vfsd_entry: (ipc_buf: u64) -> none =
-    -- Seed initial files + synthetic proc/caps
-    vfs_seed_file(0, "README.txt", "Welcome to Signet OS! Capability-native aarch64 OS written in Landin atop raw seL4.\n")
-    vfs_seed_file(1, "hello.ldn", "public main: () -> (code: i32) = code = 0 end main\n")
-    vfs_seed_file(2, "proc/caps", "Process   CSpace (attenuated)\n  uartd   slot 1 = uart_ep (PL011 MMIO 0x09000000)\n  blkd    slot 1 = blk_ep  (virtio-blk MMIO 0x0A000000 + DMA)\n  vfsd    slot 1 = vfs_ep  (16 KiB tmpfs + /proc)\n  shell   slot 1 = uart, slot 2 = vfs(RW), slot 3 = vfs(RO), slot 4 = procmgr, slot 5 = blk\n  hello   .signet.caps: slot 1 = CONSOLE, slot 2 = DONE\n  edit    .signet.caps: slot 1 = CONSOLE, slot 2 = VFS(RW & policy), slot 3 = DONE\n")
+    -- Check SignetFS superblock on sector 0 via slot 2 (blk_ep)
+    -- Magic: 0x5349474E45544653 ("SIGNETFS")
+    sb_buf := ipc_buf + 0xA00
+    mut loaded := false
+    if vfs_blk_read_sector(ipc_buf, 0, sb_buf) then
+        if read_u64(sb_buf + 0) == 0x5349474E45544653 then
+            mut s: u64 = 0
+            while s < 16 do
+                base := vfs_vaddr + (s * 1024)
+                sec0 := 1 + (s * 2)
+                _ = vfs_blk_read_sector(ipc_buf, sec0, base)
+                _ = vfs_blk_read_sector(ipc_buf, sec0 + 1, base + 512)
+                s = s + 1
+            end while
+            loaded = true
+        end if
+    end if
+
+    if not loaded then
+        -- Fresh disk: seed initial files and format SignetFS superblock
+        vfs_seed_file(0, "README.txt", "Welcome to Signet OS! Capability-native aarch64 OS written in Landin atop raw seL4.\n")
+        vfs_seed_file(1, "hello.ldn", "public main: () -> (code: i32) = code = 0 end main\n")
+        mut z: u64 = 0
+        while z < 512 do
+            write_u64(sb_buf + z, 0)
+            z = z + 8
+        end while
+        write_u64(sb_buf + 0, 0x5349474E45544653)
+        write_u64(sb_buf + 8, 1)
+        write_u64(sb_buf + 16, 16)
+        _ = vfs_blk_write_sector(ipc_buf, 0, sb_buf)
+        vfs_flush_slot(ipc_buf, 0)
+        vfs_flush_slot(ipc_buf, 1)
+    end if
+
+    -- Always refresh synthetic proc/caps in slot 2
+    vfs_seed_file(2, "proc/caps", "Process   CSpace (attenuated)\n  uartd   slot 1 = uart_ep (PL011 MMIO 0x09000000)\n  blkd    slot 1 = blk_ep  (virtio-blk MMIO 0x0A000000 + DMA)\n  vfsd    slot 1 = vfs_ep, slot 2 = blk_ep (SignetFS persistent VFS + /proc)\n  shell   slot 1 = uart, slot 2 = vfs(RW), slot 3 = vfs(RO), slot 4 = procmgr, slot 5 = blk\n  hello   .signet.caps: slot 1 = CONSOLE, slot 2 = DONE\n  edit    .signet.caps: slot 1 = CONSOLE, slot 2 = VFS(RW & policy), slot 3 = DONE\n")
 
     scratch := ipc_buf + 0x800
     payload_base := ipc_buf + 40
@@ -665,6 +736,8 @@ public vfsd_entry: (ipc_buf: u64) -> none =
                         write_u8(base + 64 + k, read_u8(payload_base + name_len + k))
                         k = k + 1
                     end while
+                    -- Persist updated file slot to virtio-blk via blkd (slot 2)
+                    vfs_flush_slot(ipc_buf, target)
                     rep_status = status_ok
                     rep_mr1 = data_len
                 else
@@ -1742,6 +1815,7 @@ public root_main: (bi: u64) -> none =
             vfs_ep := alloc_object(st, obj_endpoint, 4)
             vfs_cnode := alloc_object(st, obj_cnode, 4)
             _ = sel4_cnode_mint(ipc_buf, vfs_cnode, 1, 4, cap_init_cnode, vfs_ep, 64, rights_all, 0)
+            _ = sel4_cnode_mint(ipc_buf, vfs_cnode, 2, 4, cap_init_cnode, blk_ep, 64, rights_all, 0)
             _ = spawn_child(st, get_vfsd_addr(), vfs_cnode, 4)
 
             -- 9. Boot-time test: spawn standalone hello.elf using its .signet.caps manifest!
