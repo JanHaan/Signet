@@ -29,6 +29,8 @@ run: build $(DISK_IMG)
 		-global virtio-mmio.force-legacy=false \
 		-drive file=$(DISK_IMG),if=none,format=raw,id=hd0 \
 		-device virtio-blk-device,drive=hd0 \
+		-virtfs local,path=.,mount_tag=host0,security_model=none,id=host0 \
+		-device virtio-9p-device,fsdev=host0,mount_tag=host0 \
 		-kernel $(IMAGE)
 
 clean:

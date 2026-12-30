@@ -26,6 +26,7 @@ cap_vfs_rw: u64 = 2
 cap_vfs_ro: u64 = 3
 cap_procmgr: u64 = 4
 cap_blk: u64 = 5
+cap_ninep: u64 = 6
 
 -- Per-process buffer offsets inside the 4 KiB IPC page
 off_reply_tmp: u64 = 0xA00
@@ -237,6 +238,8 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
         ipc.console_write(ipc_buf, cap_console, "  run [--ro|--rw] <app> spawn hello or edit from USTAR initrd\n")
         ipc.console_write(ipc_buf, cap_console, "  blk-read <sec>        read persistent sector via blkd\n")
         ipc.console_write(ipc_buf, cap_console, "  blk-write <sec> <txt> write persistent sector via blkd\n")
+        ipc.console_write(ipc_buf, cap_console, "  host-ls               list live host directory via 9pd (/host)\n")
+        ipc.console_write(ipc_buf, cap_console, "  host-cat <file>       read live host file via 9pd (/host)\n")
         return
     end if
 
@@ -297,6 +300,22 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
 
     if ipc.buf_starts_with(line_buf, line_len, "blk-write ") then
         shell_blk_write(ipc_buf, line_buf + 10, line_len - 10)
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "host-ls") then
+        tag := sel4.msg_info_new(0, 0, 0, 2)
+        sel4.syscall_raw(sel4.sys_call, cap_ninep, tag, ipc.op_list, 0, 0, 0, scratch)
+        if sel4.read_u64(scratch + 16) == ipc.status_ok then
+            print_ipc_payload(ipc_buf, sel4.read_u64(scratch + 24))
+        else
+            ipc.console_write(ipc_buf, cap_console, "host-ls error (9pd offline?)\n")
+        end if
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "host-cat ") then
+        shell_cat(ipc_buf, cap_ninep, line_buf + 9, line_len - 9)
         return
     end if
 

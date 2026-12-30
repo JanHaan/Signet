@@ -31,6 +31,9 @@ public sys_reply_recv: i64 = -2
 --- Synchronous send without waiting for a reply (`seL4_Send`).
 public sys_send: i64 = -3
 
+--- Non-blocking send / `seL4_Signal` on a Notification (`seL4_SysNBSend`).
+public sys_nb_send: i64 = -4
+
 --- Block until a message arrives on an endpoint or notification (`seL4_Recv`).
 public sys_recv: i64 = -5
 
@@ -59,6 +62,9 @@ public inv_tcb_suspend: u64 = 11
 --- Resume execution of a suspended TCB.
 public inv_tcb_resume: u64 = 12
 
+--- Bind an asynchronous `Notification` to a TCB (`TCBBindNotification`).
+public inv_tcb_bind_notification: u64 = 13
+
 --- Revoke all capabilities derived from a given CSlot.
 public inv_cnode_revoke: u64 = 17
 
@@ -73,6 +79,15 @@ public inv_cnode_mint: u64 = 21
 
 --- Move the implicit reply capability from the last `Recv` into a CSlot.
 public inv_cnode_save_caller: u64 = 25
+
+--- Issue an `IRQHandler` capability for a hardware IRQ (`IRQIssueIRQHandler`).
+public inv_irq_control_get: u64 = 26
+
+--- Acknowledge a hardware IRQ to re-enable delivery (`IRQAckIRQ`).
+public inv_irq_handler_ack: u64 = 27
+
+--- Bind a `Notification` to an `IRQHandler` (`IRQSetIRQHandler`).
+public inv_irq_handler_set_notification: u64 = 28
 
 --- Map a paging structure (L1/L2/L3 table) into an ARMv8 VSpace.
 public inv_arm_page_table_map: u64 = 38
@@ -120,6 +135,9 @@ public obj_tcb_bits: u64 = 11
 --- Size exponent (bits) for `obj_endpoint` (2^4 = 16 bytes).
 public obj_endpoint_bits: u64 = 4
 
+--- Size exponent (bits) for `obj_notification` (2^5 = 32 bytes).
+public obj_notification_bits: u64 = 5
+
 --- Size exponent (bits) for 4 KiB frames, page tables, and VSpace roots.
 public obj_small_page_bits: u64 = 12
 
@@ -141,6 +159,9 @@ public cap_init_cnode: u64 = 2
 
 --- Root task's own VSpace root capability slot (`seL4_CapInitThreadVSpace`).
 public cap_init_vspace: u64 = 3
+
+--- Root task's IRQ control capability slot (`seL4_CapIRQControl`).
+public cap_irq_control: u64 = 4
 
 --- Initial ASID pool capability slot (`seL4_CapInitThreadASIDPool`).
 public cap_init_asid_pool: u64 = 6
@@ -446,6 +467,15 @@ public untyped_retype: (ipc_buf: u64, untyped: u64, obj_type: u64, size_bits: u6
     err = invoke(ipc_buf, untyped, tag, obj_type, size_bits, node_index, node_depth)
 end untyped_retype
 
+--- Copy a capability from `(src_root, src_index, src_depth)` into
+--- `(dest_cnode, dest_index, dest_depth)` with attenuated `rights`.
+public cnode_copy: (ipc_buf: u64, dest_cnode: u64, dest_index: u64, dest_depth: u64, src_root: u64, src_index: u64, src_depth: u64, rights: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, src_root)
+    ipc_set_mr(ipc_buf, 4, rights)
+    tag := msg_info_new(inv_cnode_copy, 0, 1, 5)
+    err = invoke(ipc_buf, dest_cnode, tag, dest_index, dest_depth, src_index, src_depth)
+end cnode_copy
+
 --- Mint a capability from `(src_root, src_index, src_depth)` into
 --- `(dest_cnode, dest_index, dest_depth)` with seL4 capability `rights` and `badge`.
 --- The destination CSlot must be empty.
@@ -554,3 +584,35 @@ public tcb_resume: (ipc_buf: u64, tcb: u64) -> (err: u64) =
     tag := msg_info_new(inv_tcb_resume, 0, 0, 0)
     err = invoke(ipc_buf, tcb, tag, 0, 0, 0, 0)
 end tcb_resume
+
+--- Bind asynchronous `ntfn` to `tcb` so `seL4_Recv` wakes on both IPC and signals/IRQs.
+public tcb_bind_notification: (ipc_buf: u64, tcb: u64, ntfn: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, ntfn)
+    tag := msg_info_new(inv_tcb_bind_notification, 0, 1, 0)
+    err = invoke(ipc_buf, tcb, tag, 0, 0, 0, 0)
+end tcb_bind_notification
+
+--- Issue an `IRQHandler` capability for hardware `irq` into `(root, index, depth)`.
+public irq_control_get: (ipc_buf: u64, irq: u64, root: u64, index: u64, depth: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, root)
+    tag := msg_info_new(inv_irq_control_get, 0, 1, 3)
+    err = invoke(ipc_buf, cap_irq_control, tag, irq, index, depth, 0)
+end irq_control_get
+
+--- Bind `ntfn` (typically badged) to `irq_handler` so hardware IRQs signal `ntfn`.
+public irq_handler_set_notification: (ipc_buf: u64, irq_handler: u64, ntfn: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, ntfn)
+    tag := msg_info_new(inv_irq_handler_set_notification, 0, 1, 0)
+    err = invoke(ipc_buf, irq_handler, tag, 0, 0, 0, 0)
+end irq_handler_set_notification
+
+--- Acknowledge `irq_handler` at the GIC so subsequent interrupts can be delivered.
+public irq_handler_ack: (ipc_buf: u64, irq_handler: u64) -> (err: u64) =
+    tag := msg_info_new(inv_irq_handler_ack, 0, 0, 0)
+    err = invoke(ipc_buf, irq_handler, tag, 0, 0, 0, 0)
+end irq_handler_ack
+
+--- Signal an asynchronous `Notification` capability (non-blocking `seL4_Signal`).
+public signal: (ipc_buf: u64, ntfn: u64) -> none =
+    syscall_raw(sys_nb_send, ntfn, 0, 0, 0, 0, 0, ipc_buf + ipc_scratch_offset)
+end signal

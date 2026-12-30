@@ -1,0 +1,13 @@
+-- Declarative `.signet.caps` manifest for `vfsd.elf` (isolated persistent VFS).
+--   slot 1 = SERVICE_EP (receive-only `vfs_ep`)
+--   slot 2 = BLK        (client RPC `blk_ep`)
+link(symbol: "signet_caps_manifest")
+public signet_caps_manifest: [12]u32 = [
+    0x434E4753, 1, 2, 0,
+    1, 6, 1, 0,
+    2, 5, 3, 0
+]
+
+public main: () -> (code: i32) =
+    code = 0
+end main

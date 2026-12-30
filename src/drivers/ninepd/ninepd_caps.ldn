@@ -1,0 +1,11 @@
+-- Declarative `.signet.caps` manifest for `9pd.elf` (isolated VirtIO-9P driver).
+--   slot 1 = SERVICE_EP (receive-only `ninep_ep`)
+link(symbol: "signet_caps_manifest")
+public signet_caps_manifest: [8]u32 = [
+    0x434E4753, 1, 1, 0,
+    1, 6, 1, 0
+]
+
+public main: () -> (code: i32) =
+    code = 0
+end main

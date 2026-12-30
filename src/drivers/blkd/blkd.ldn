@@ -1,0 +1,237 @@
+--  Signet Isolated Hardware Driver: VirtIO-MMIO v2 Block Device (`blkd.elf`).
+--
+--  Runs in its own isolated ARMv8 VSpace (W^X) with VirtIO-MMIO mapped uncached
+--  at `0x31000000..0x31003FFF` and a dedicated 4 KiB DMA page at `0x32000000`
+--  (whose physical address is written at `0x32000F00` by `root` before launch).
+import signet/lib/sel4
+import signet/lib/ipc
+
+virtio_vaddr: u64 = 0x31000000
+blk_dma_vaddr: u64 = 0x32000000
+
+virtio_num_slots: u64 = 32
+virtio_slot_stride: u64 = 0x200
+virtio_magic: u32 = 0x74726976
+virtio_version_modern: u32 = 2
+virtio_dev_blk: u32 = 2
+
+virtio_reg_magic: u64 = 0x000
+virtio_reg_version: u64 = 0x004
+virtio_reg_device_id: u64 = 0x008
+virtio_reg_drv_feat: u64 = 0x020
+virtio_reg_drv_feat_sel: u64 = 0x024
+virtio_reg_queue_sel: u64 = 0x030
+virtio_reg_queue_num: u64 = 0x038
+virtio_reg_queue_ready: u64 = 0x044
+virtio_reg_queue_notify: u64 = 0x050
+virtio_reg_isr: u64 = 0x060
+virtio_reg_isr_ack: u64 = 0x064
+virtio_reg_status: u64 = 0x070
+virtio_reg_desc_low: u64 = 0x080
+virtio_reg_desc_high: u64 = 0x084
+virtio_reg_avail_low: u64 = 0x090
+virtio_reg_avail_high: u64 = 0x094
+virtio_reg_used_low: u64 = 0x0A0
+virtio_reg_used_high: u64 = 0x0A4
+
+virtio_queue_size: u64 = 8
+virtio_queue_mask: u64 = 7
+virtio_poll_limit: u64 = 10000000
+
+blk_sector_size: u64 = 512
+dma_off_avail: u64 = 0x100
+dma_off_used: u64 = 0x200
+dma_off_req: u64 = 0x300
+dma_off_status: u64 = 0x310
+dma_off_data: u64 = 0x400
+dma_off_paddr: u64 = 0xF00
+
+cap_ep: u64 = 1
+stat_kind_device: u64 = 3
+
+virtio_blk_find: () -> (dev_base: u64) =
+    dev_base = 0
+    mut slot: u64 = 0
+    while slot < virtio_num_slots do
+        base := virtio_vaddr + (slot * virtio_slot_stride)
+        if sel4.mmio_read_u32(base + virtio_reg_magic) == virtio_magic and sel4.mmio_read_u32(base + virtio_reg_version) == virtio_version_modern and sel4.mmio_read_u32(base + virtio_reg_device_id) == virtio_dev_blk then
+            dev_base = base
+            return
+        end if
+        slot = slot + 1
+    end while
+end virtio_blk_find
+
+virtio_blk_init: (dev: u64, dma_paddr: u64) -> (ok: bool) =
+    sel4.mmio_write_u32(dev + virtio_reg_status, 0)
+    sel4.mmio_write_u32(dev + virtio_reg_status, 1)
+    sel4.mmio_write_u32(dev + virtio_reg_status, 3)
+    sel4.mmio_write_u32(dev + virtio_reg_drv_feat_sel, 0)
+    sel4.mmio_write_u32(dev + virtio_reg_drv_feat, 0)
+    sel4.mmio_write_u32(dev + virtio_reg_drv_feat_sel, 1)
+    sel4.mmio_write_u32(dev + virtio_reg_drv_feat, 1)
+    sel4.mmio_write_u32(dev + virtio_reg_status, 11)
+    if (sel4.mmio_read_u32(dev + virtio_reg_status) & 8) == 0 then
+        ok = false
+        return
+    end if
+    mut z: u64 = 0
+    while z < 1024 do
+        sel4.write_u64(blk_dma_vaddr + z, 0)
+        z = z + 8
+    end while
+    sel4.dsb_sy()
+    sel4.mmio_write_u32(dev + virtio_reg_queue_sel, 0)
+    sel4.mmio_write_u32(dev + virtio_reg_queue_num, u32(virtio_queue_size))
+    desc_p := dma_paddr
+    avail_p := dma_paddr + dma_off_avail
+    used_p := dma_paddr + dma_off_used
+    sel4.mmio_write_u32(dev + virtio_reg_desc_low, u32(desc_p & 0xFFFFFFFF))
+    sel4.mmio_write_u32(dev + virtio_reg_desc_high, u32(desc_p >> 32))
+    sel4.mmio_write_u32(dev + virtio_reg_avail_low, u32(avail_p & 0xFFFFFFFF))
+    sel4.mmio_write_u32(dev + virtio_reg_avail_high, u32(avail_p >> 32))
+    sel4.mmio_write_u32(dev + virtio_reg_used_low, u32(used_p & 0xFFFFFFFF))
+    sel4.mmio_write_u32(dev + virtio_reg_used_high, u32(used_p >> 32))
+    sel4.mmio_write_u32(dev + virtio_reg_queue_ready, 1)
+    sel4.mmio_write_u32(dev + virtio_reg_status, 15)
+    ok = true
+end virtio_blk_init
+
+virtio_blk_io: (dev: u64, dma_paddr: u64, is_write: u64, sector: u64) -> (ok: bool) =
+    sel4.write_u32(blk_dma_vaddr + dma_off_req + 0, is_write)
+    sel4.write_u32(blk_dma_vaddr + dma_off_req + 4, 0)
+    sel4.write_u64(blk_dma_vaddr + dma_off_req + 8, sector)
+    sel4.write_u8(blk_dma_vaddr + dma_off_status, u8(0xFF))
+
+    d0 := blk_dma_vaddr
+    sel4.write_u64(d0 + 0, dma_paddr + dma_off_req)
+    sel4.write_u32(d0 + 8, 16)
+    sel4.write_u16(d0 + 12, 1)
+    sel4.write_u16(d0 + 14, 1)
+
+    d1 := blk_dma_vaddr + 0x10
+    sel4.write_u64(d1 + 0, dma_paddr + dma_off_data)
+    sel4.write_u32(d1 + 8, blk_sector_size)
+    mut d1_flags: u64 = 1
+    if is_write == 0 then
+        d1_flags = 3
+    end if
+    sel4.write_u16(d1 + 12, d1_flags)
+    sel4.write_u16(d1 + 14, 2)
+
+    d2 := blk_dma_vaddr + 0x20
+    sel4.write_u64(d2 + 0, dma_paddr + dma_off_status)
+    sel4.write_u32(d2 + 8, 1)
+    sel4.write_u16(d2 + 12, 2)
+    sel4.write_u16(d2 + 14, 0)
+
+    prev_used := sel4.read_u16(blk_dma_vaddr + dma_off_used + 2)
+    avail_idx := sel4.read_u16(blk_dma_vaddr + dma_off_avail + 2)
+    slot := avail_idx & virtio_queue_mask
+    sel4.write_u16(blk_dma_vaddr + dma_off_avail + 4 + (slot * 2), 0)
+    sel4.dsb_sy()
+    sel4.write_u16(blk_dma_vaddr + dma_off_avail + 2, (avail_idx + 1) & 0xFFFF)
+    sel4.dsb_sy()
+    sel4.mmio_write_u32(dev + virtio_reg_queue_notify, 0)
+
+    mut spins: u64 = 0
+    while sel4.read_u16(blk_dma_vaddr + dma_off_used + 2) == prev_used and spins < virtio_poll_limit do
+        sel4.dsb_sy()
+        spins = spins + 1
+    end while
+    sel4.dsb_sy()
+    isr := sel4.mmio_read_u32(dev + virtio_reg_isr)
+    if isr <> 0 then
+        sel4.mmio_write_u32(dev + virtio_reg_isr_ack, isr)
+    end if
+    ok = sel4.read_u16(blk_dma_vaddr + dma_off_used + 2) <> prev_used and sel4.read_u8(blk_dma_vaddr + dma_off_status) == u8(0)
+end virtio_blk_io
+
+link(symbol: "_start")
+public extern(naked) user_start: () -> none =
+    assembler.block("""
+        bl app_main
+    1:
+        b 1b
+    """)
+end user_start
+
+link(symbol: "app_main")
+public app_main: (ipc_buf: u64) -> none =
+    dma_paddr := sel4.read_u64(blk_dma_vaddr + dma_off_paddr)
+    dev := virtio_blk_find()
+    mut ready := false
+    if dev <> 0 then
+        ready = virtio_blk_init(dev, dma_paddr)
+    end if
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    payload := ipc_buf + ipc.payload_offset
+    sel4.syscall_raw(sel4.sys_recv, cap_ep, 0, 0, 0, 0, 0, scratch)
+    while true do
+        recv_bytes := ipc.recv_payload_bytes(sel4.read_u64(scratch + 8))
+        op := sel4.read_u64(scratch + 16)
+        sector := sel4.read_u64(scratch + 24)
+        length := sel4.read_u64(scratch + 32)
+        mut rep_st: u64 = ipc.status_invalid_op
+        mut rep_mr1: u64 = 0
+        mut rep_len: u64 = 2
+
+        if ready then
+            if op == ipc.op_read then
+                mut n: u64 = length
+                if n > blk_sector_size then
+                    n = blk_sector_size
+                end if
+                if virtio_blk_io(dev, dma_paddr, 0, sector) then
+                    mut i: u64 = 0
+                    while i < n do
+                        sel4.write_u8(payload + i, sel4.read_u8(blk_dma_vaddr + dma_off_data + i))
+                        i = i + 1
+                    end while
+                    rep_st = ipc.status_ok
+                    rep_mr1 = n
+                    rep_len = ipc.inline_msg_len(n)
+                else
+                    rep_st = ipc.status_io_err
+                end if
+            end if
+            if op == ipc.op_write then
+                mut n: u64 = length
+                if n > blk_sector_size then
+                    n = blk_sector_size
+                end if
+                if n > recv_bytes then
+                    n = recv_bytes
+                end if
+                mut i: u64 = 0
+                while i < blk_sector_size do
+                    if i < n then
+                        sel4.write_u8(blk_dma_vaddr + dma_off_data + i, sel4.read_u8(payload + i))
+                    else
+                        sel4.write_u8(blk_dma_vaddr + dma_off_data + i, u8(0))
+                    end if
+                    i = i + 1
+                end while
+                if virtio_blk_io(dev, dma_paddr, 1, sector) then
+                    rep_st = ipc.status_ok
+                    rep_mr1 = n
+                else
+                    rep_st = ipc.status_io_err
+                end if
+            end if
+            if op == ipc.op_stat then
+                rep_st = ipc.status_ok
+                rep_mr1 = stat_kind_device
+            end if
+        else
+            rep_st = ipc.status_io_err
+        end if
+
+        rep_tag := sel4.msg_info_new(0, 0, 0, rep_len)
+        sel4.syscall_raw(sel4.sys_reply_recv, cap_ep, rep_tag, rep_st, rep_mr1, 0, 0, scratch)
+    end while
+end app_main
+
+public main: () -> (code: i32) =
+    code = 0
+end main

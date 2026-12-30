@@ -1,0 +1,126 @@
+--  Signet Shared Library: Lock-Free Shared-Memory I/O Ring (`sring`).
+--
+--  Inspired by Linux `io_uring`, seL4 `sDDF`, and WinNT IOCP: decouples
+--  request submission from syscalls and hardware interrupts by placing a
+--  16-entry Submission Queue (SQ), a 16-entry Completion Queue (CQ), and a
+--  3 KiB zero-copy data area inside a single shared 4 KiB VMO page, paired
+--  with `seL4_Notification` doorbells.
+--
+--  4 KiB VMO Page Layout (`base`):
+--    +0x000..+0x03F  SQ header: head(u32), tail(u32), mask(u32=15), flags(u32)
+--    +0x040..+0x23F  SQ entries [16] x 32 B: op(u32), flags(u32), arg0(u64),
+--                    buf_off(u32), len(u32), user_data(u64)
+--    +0x240..+0x27F  CQ header: head(u32), tail(u32), mask(u32=15), flags(u32)
+--    +0x280..+0x37F  CQ entries [16] x 16 B: status(u32), len(u32), user_data(u64)
+--    +0x400..+0xFFF  Zero-copy inline data arena (3072 bytes)
+import signet/lib/sel4
+
+public ring_entries: u64 = 16
+public ring_mask: u64 = 15
+
+public off_sq_head: u64 = 0x000
+public off_sq_tail: u64 = 0x004
+public off_sq_mask: u64 = 0x008
+public off_sq_ring: u64 = 0x040
+public sqe_size: u64 = 32
+
+public off_cq_head: u64 = 0x240
+public off_cq_tail: u64 = 0x244
+public off_cq_mask: u64 = 0x248
+public off_cq_ring: u64 = 0x280
+public cqe_size: u64 = 16
+
+public off_data_arena: u64 = 0x400
+public data_arena_size: u64 = 3072
+
+--- Initialize a freshly zeroed 4 KiB shared VMO page at `base` as an empty `sring`.
+public init: (base: u64) -> none =
+    sel4.write_u32(base + off_sq_head, 0)
+    sel4.write_u32(base + off_sq_tail, 0)
+    sel4.write_u32(base + off_sq_mask, ring_mask)
+    sel4.write_u32(base + off_cq_head, 0)
+    sel4.write_u32(base + off_cq_tail, 0)
+    sel4.write_u32(base + off_cq_mask, ring_mask)
+    sel4.dsb_sy()
+end init
+
+--- Push one Submission Queue Entry (SQE) into `base`. Returns false if full.
+public sq_push: (base: u64, op: u64, arg0: u64, buf_off: u64, length: u64, user_data: u64) -> (ok: bool) =
+    head := sel4.read_u32(base + off_sq_head)
+    tail := sel4.read_u32(base + off_sq_tail)
+    if ((tail - head) & 0xFFFFFFFF) >= ring_entries then
+        ok = false
+        return
+    end if
+    slot := tail & ring_mask
+    ent := base + off_sq_ring + (slot * sqe_size)
+    sel4.write_u32(ent + 0, op)
+    sel4.write_u32(ent + 4, 0)
+    sel4.write_u64(ent + 8, arg0)
+    sel4.write_u32(ent + 16, buf_off)
+    sel4.write_u32(ent + 20, length)
+    sel4.write_u64(ent + 24, user_data)
+    sel4.dsb_sy()
+    sel4.write_u32(base + off_sq_tail, (tail + 1) & 0xFFFFFFFF)
+    sel4.dsb_sy()
+    ok = true
+end sq_push
+
+--- Return true if at least one SQE is waiting to be consumed from `base`.
+public sq_has_work: (base: u64) -> (ready: bool) =
+    sel4.dsb_sy()
+    ready = sel4.read_u32(base + off_sq_head) <> sel4.read_u32(base + off_sq_tail)
+end sq_has_work
+
+--- Return the address of the current head SQE (caller must check `sq_has_work` first).
+public sq_peek: (base: u64) -> (ent_addr: u64) =
+    head := sel4.read_u32(base + off_sq_head)
+    ent_addr = base + off_sq_ring + ((head & ring_mask) * sqe_size)
+end sq_peek
+
+--- Advance the SQ head pointer after consuming the head SQE.
+public sq_consume: (base: u64) -> none =
+    head := sel4.read_u32(base + off_sq_head)
+    sel4.dsb_sy()
+    sel4.write_u32(base + off_sq_head, (head + 1) & 0xFFFFFFFF)
+    sel4.dsb_sy()
+end sq_consume
+
+--- Push one Completion Queue Entry (CQE) into `base`. Returns false if full.
+public cq_push: (base: u64, status: u64, length: u64, user_data: u64) -> (ok: bool) =
+    head := sel4.read_u32(base + off_cq_head)
+    tail := sel4.read_u32(base + off_cq_tail)
+    if ((tail - head) & 0xFFFFFFFF) >= ring_entries then
+        ok = false
+        return
+    end if
+    slot := tail & ring_mask
+    ent := base + off_cq_ring + (slot * cqe_size)
+    sel4.write_u32(ent + 0, status)
+    sel4.write_u32(ent + 4, length)
+    sel4.write_u64(ent + 8, user_data)
+    sel4.dsb_sy()
+    sel4.write_u32(base + off_cq_tail, (tail + 1) & 0xFFFFFFFF)
+    sel4.dsb_sy()
+    ok = true
+end cq_push
+
+--- Return true if at least one CQE is ready to be consumed from `base`.
+public cq_has_work: (base: u64) -> (ready: bool) =
+    sel4.dsb_sy()
+    ready = sel4.read_u32(base + off_cq_head) <> sel4.read_u32(base + off_cq_tail)
+end cq_has_work
+
+--- Return the address of the current head CQE (caller must check `cq_has_work` first).
+public cq_peek: (base: u64) -> (ent_addr: u64) =
+    head := sel4.read_u32(base + off_cq_head)
+    ent_addr = base + off_cq_ring + ((head & ring_mask) * cqe_size)
+end cq_peek
+
+--- Advance the CQ head pointer after consuming the head CQE.
+public cq_consume: (base: u64) -> none =
+    head := sel4.read_u32(base + off_cq_head)
+    sel4.dsb_sy()
+    sel4.write_u32(base + off_cq_head, (head + 1) & 0xFFFFFFFF)
+    sel4.dsb_sy()
+end cq_consume

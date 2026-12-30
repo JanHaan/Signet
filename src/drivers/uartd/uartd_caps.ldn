@@ -1,0 +1,15 @@
+-- Declarative `.signet.caps` manifest for `uartd.elf` (PL011 IRQ-driven driver).
+--   slot 1 = SERVICE_EP (receive-only `uart_ep`)
+--   slot 2 = IRQ        (PL011 SPI IRQ 33 handler)
+--   slot 3 = SELF_CNODE (own 16-slot CNode for saving blocked reader reply cap)
+link(symbol: "signet_caps_manifest")
+public signet_caps_manifest: [16]u32 = [
+    0x434E4753, 1, 3, 0,
+    1, 6, 1, 0,
+    2, 7, 3, 0,
+    3, 8, 3, 0
+]
+
+public main: () -> (code: i32) =
+    code = 0
+end main

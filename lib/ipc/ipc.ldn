@@ -123,6 +123,18 @@ public cap_id_procmgr: u64 = 4
 --- `.signet.caps` capability ID for the virtio-blk driver (`blkd`).
 public cap_id_blk: u64 = 5
 
+--- `.signet.caps` capability ID for a service's own receive-only endpoint (`rights_read`).
+public cap_id_service_ep: u64 = 6
+
+--- `.signet.caps` capability ID for a driver's hardware IRQ handler.
+public cap_id_irq: u64 = 7
+
+--- `.signet.caps` capability ID for a driver's own CNode (for `CNodeSaveCaller` async replies).
+public cap_id_self_cnode: u64 = 8
+
+--- `.signet.caps` capability ID for the host-shared `virtio-9p` driver (`9pd`, `/host`).
+public cap_id_ninep: u64 = 9
+
 --- Signet VFS/manifest right bitmask: read-only (`0b01`).
 public cap_right_ro: u64 = 1
 
@@ -148,6 +160,19 @@ ascii_del: u8 = 127
 public inline_msg_len: (byte_len: u64) -> (words: u64) =
     words = 4 + ((byte_len + 7) / 8)
 end inline_msg_len
+
+--- Compute the number of inline payload bytes actually carried in a received `tag`.
+public recv_payload_bytes: (tag: u64) -> (bytes: u64) =
+    words := sel4.msg_info_length(tag)
+    if words <= 4 then
+        bytes = 0
+    else
+        bytes = (words - 4) * 8
+        if bytes > max_inline_bytes then
+            bytes = max_inline_bytes
+        end if
+    end if
+end recv_payload_bytes
 
 --- Return true iff the byte ranges `[a, a + a_len)` and `[b, b + b_len)` have
 --- identical length and byte contents.

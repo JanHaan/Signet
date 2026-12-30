@@ -1,167 +1,64 @@
---  Signet Root Task, Core Drivers & `procmgr`.
+--  Signet Minimal Trusted Core: Bootstrap & `procmgr` (`src/root/main.ldn`).
 --
---  Initial seL4 userland task (`_sel4_start` -> `landin_root_main`). Receives
---  the kernel `seL4_BootInfo` pointer in `x0` and bootstraps the Signet
---  environment:
---    1. Initializes CSlot, untyped RAM, and frame/CSlot reclamation pools.
---    2. Spawns core service threads in attenuated CNodes:
---         - `uartd`: PL011 MMIO serial console (`0x09000000`).
---         - `blkd`:  VirtIO-MMIO v2 block device (`0x0A000000`) with DMA page.
---         - `vfsd`:  Persistent 16-slot VFS backed by `blkd` + `/proc/caps`.
---    3. Locates userland ELF64 binaries inside the embedded USTAR `initrd.tar`.
---    4. Boot-tests `hello.elf` and reaps all of its frames and CSlots.
---    5. Spawns interactive `shell.elf` in its own isolated VSpace & CSpace.
---    6. Enters the `procmgr` IPC loop serving `op_spawn` (with `.signet.caps`
---       policy intersection and automatic reaping on exit) and `op_ps`.
+--  Zero drivers, zero filesystems, and zero shell logic live in `root`.
+--  Every hardware driver (`uartd.elf`, `blkd.elf`, `ninepd.elf`), OS service
+--  (`vfsd.elf`), and userland app (`shell.elf`, `edit.elf`, `hello.elf`) is
+--  loaded from the embedded USTAR `initrd.tar` into its own isolated ARMv8
+--  VSpace (strict W^X + I-cache unification) and `.signet.caps` attenuated
+--  CSpace.
 import signet/lib/sel4
 import signet/lib/ipc
 import signet/lib/tar
 
--- ============================================================================
--- Hardware Physical Addresses & Root-Task Virtual Memory Map
--- ============================================================================
-
+-- Hardware physical addresses & target driver virtual addresses
 pl011_paddr: u64 = 0x09000000
 pl011_vaddr: u64 = 0x30000000
+pl011_irq: u64 = 33
+pl011_irq_badge: u64 = 0x100
+
 virtio_paddr: u64 = 0x0A000000
 virtio_vaddr: u64 = 0x31000000
-blk_dma_vaddr: u64 = 0x32000000
+virtio_pages: u64 = 4
+dma_vaddr: u64 = 0x32000000
+dma_off_paddr: u64 = 0xF00
+
 vfs_vaddr: u64 = 0x40000000
+vfs_pages: u64 = 4
+
 pool_vaddr: u64 = 0x48000000
 elf_scratch_vaddr: u64 = 0x50000000
-thread_vaddr_base: u64 = 0x20000000
 
--- Child ELF64 process fixed virtual layout (inside each child's private VSpace)
+child_cnode_bits: u64 = 4
+child_cap_fault: u64 = 15
+child_fault_badge: u64 = 0xBAD0
 child_ipc_vaddr_default: u64 = 0x10000000
 child_stack_vaddr_default: u64 = 0x10002000
 child_stack_top_offset: u64 = 0xFF0
-child_cnode_bits: u64 = 4
-child_cnode_max_slot: u64 = 16
 
--- ============================================================================
--- Allocator & Reclamation State Layout (`st = ipc_buf + 0x900`)
--- ============================================================================
---  State struct offsets (each field is a 64-bit word):
---    +0:  ipc_buf            Root task's IPC buffer address
---    +8:  next_slot          Next never-used CSlot in root CNode
---    +16: end_slot           Exclusive upper bound of initial empty CSlots
---    +24: ram_untyped        CSlot of largest RAM untyped from BootInfo
---    +32: next_vaddr         Bump virtual address for in-VSpace service threads
---    +40: frame_pool_count   Free reclaimed 4 KiB frames (@ `pool_vaddr + 0x000`)
---    +48: cslot_pool_count   Free reclaimed root CSlots  (@ `pool_vaddr + 0x400`)
---    +56: spawned_count      Total ELF64 processes spawned since boot
---    +64: reclaimed_total    Total 4 KiB frames reclaimed by `reap_child`
---    +72: child_frames_len   Frames owned by current foreground child (@ `pool_vaddr + 0x800`)
---    +80: child_caps_len     Non-frame caps owned by current child   (@ `pool_vaddr + 0xC00`)
-
+-- Allocator & reclamation state block (`st = ipc_buf + 0x900`)
 st_offset_in_ipc_page: u64 = 0x900
 st_ipc_buf: u64 = 0
 st_next_slot: u64 = 8
 st_end_slot: u64 = 16
 st_ram_untyped: u64 = 24
-st_next_vaddr: u64 = 32
 st_frame_pool_cnt: u64 = 40
 st_cslot_pool_cnt: u64 = 48
 st_spawned_cnt: u64 = 56
 st_reclaimed_total: u64 = 64
 st_child_frames_len: u64 = 72
 st_child_caps_len: u64 = 80
+st_dma_used_ut: u64 = 88
+st_last_vspace: u64 = 96
+st_last_cnode: u64 = 104
 
--- Four 1 KiB (128-entry) tracking tables share the 4 KiB page at `pool_vaddr`;
--- capped at 120 entries each for headroom.
-pool_max_entries: u64 = 120
+-- Pool page offsets (`pool_vaddr`)
 pool_off_frames: u64 = 0x000
 pool_off_cslots: u64 = 0x400
 pool_off_child_frames: u64 = 0x800
 pool_off_child_caps: u64 = 0xC00
+pool_max_entries: u64 = 120
 
--- ============================================================================
--- Device, VFS, ELF64 & seL4 BootInfo Constants
--- ============================================================================
-
--- Common service CSlots inside service CNodes (`uartd`, `blkd`, `vfsd`)
-service_cap_ep: u64 = 1
-vfs_cap_blk: u64 = 2
-stat_kind_device: u64 = 3
-
--- ARM PL011 UART MMIO registers & Flag Register bits
-pl011_reg_dr: u64 = 0x00
-pl011_reg_fr: u64 = 0x18
-pl011_fr_rxfe: u32 = 0x10
-pl011_fr_txff: u32 = 0x20
-
--- VirtIO MMIO v2 (modern) register offsets & protocol constants
-virtio_magic: u32 = 0x74726976
-virtio_version_modern: u32 = 2
-virtio_dev_blk: u32 = 2
-virtio_num_slots: u64 = 32
-virtio_slot_stride: u64 = 0x200
-virtio_reg_magic: u64 = 0x000
-virtio_reg_version: u64 = 0x004
-virtio_reg_device_id: u64 = 0x008
-virtio_reg_driver_features: u64 = 0x020
-virtio_reg_driver_features_sel: u64 = 0x024
-virtio_reg_queue_sel: u64 = 0x030
-virtio_reg_queue_num: u64 = 0x038
-virtio_reg_queue_ready: u64 = 0x044
-virtio_reg_queue_notify: u64 = 0x050
-virtio_reg_interrupt_status: u64 = 0x060
-virtio_reg_interrupt_ack: u64 = 0x064
-virtio_reg_status: u64 = 0x070
-virtio_reg_queue_desc_low: u64 = 0x080
-virtio_reg_queue_desc_high: u64 = 0x084
-virtio_reg_queue_driver_low: u64 = 0x090
-virtio_reg_queue_driver_high: u64 = 0x094
-virtio_reg_queue_device_low: u64 = 0x0A0
-virtio_reg_queue_device_high: u64 = 0x0A4
-
-virtio_status_reset: u32 = 0
-virtio_status_ack: u32 = 1
-virtio_status_ack_driver: u32 = 3
-virtio_status_features_ok: u32 = 8
-virtio_status_ack_driver_feat: u32 = 11
-virtio_status_driver_ok_all: u32 = 15
-virtio_queue_size: u32 = 8
-virtio_queue_mask: u64 = 7
-virtq_desc_f_next: u64 = 1
-virtq_desc_f_write: u64 = 2
-virtio_poll_limit: u64 = 10000000
-blk_sector_size: u64 = 512
-
--- VirtIO-blk 4 KiB DMA page layout (`blk_dma_vaddr` / `dma_paddr`):
---   +0x000  Descriptor table (8 × 16 B)
---   +0x100  Available ring (`idx` at +0x102, `ring[]` at +0x104)
---   +0x200  Used ring (`idx` at +0x202)
---   +0x300  `virtio_blk_req` header (16 B: type, reserved, sector)
---   +0x310  1-byte completion status (0 = OK, seeded to 0xFF)
---   +0x400  512-byte sector bounce buffer
---   +0xF00  Physical address of this DMA page (written by root task)
-dma_off_desc: u64 = 0x000
-dma_off_avail: u64 = 0x100
-dma_off_used: u64 = 0x200
-dma_off_req: u64 = 0x300
-dma_off_status: u64 = 0x310
-dma_off_data: u64 = 0x400
-dma_off_paddr: u64 = 0xF00
-
--- Persistent Signet VFS on-disk & in-memory table geometry
--- Disk sector 0 = superblock (`"SIGNETFS"`, version=1, slots=16);
--- file slot `s` occupies 1024 bytes (`vfs_vaddr + s * 1024`) and disk sectors `1 + 2*s .. 2 + 2*s`.
-vfs_super_magic: u64 = 0x5349474E45544653
-vfs_max_files: u64 = 16
-vfs_slot_stride: u64 = 1024
-vfs_pages: u64 = 4
-vfs_off_used: u64 = 0
-vfs_off_data_len: u64 = 8
-vfs_off_name_len: u64 = 16
-vfs_off_name: u64 = 24
-vfs_off_data: u64 = 64
-vfs_max_name_len: u64 = 40
-vfs_max_data_len: u64 = 850
-vfs_list_limit: u64 = 880
-vfs_sb_buf_offset: u64 = 0xA00
-
--- ELF64 header & program header field offsets
+-- ELF64 header & program header offsets
 elf_magic_le: u64 = 0x464C457F
 elf_off_entry: u64 = 24
 elf_off_phoff: u64 = 32
@@ -175,11 +72,8 @@ ph_off_filesz: u64 = 32
 ph_off_memsz: u64 = 40
 pf_exec: u64 = 1
 pf_write: u64 = 2
-child_cap_fault: u64 = 15
-child_fault_badge: u64 = 0xBAD0
-st_dma_used_ut: u64 = 88
 
--- seL4 aarch64 `seL4_BootInfo` struct offsets
+-- seL4 BootInfo offsets
 bi_off_ipc_buf: u64 = 0x20
 bi_off_empty_start: u64 = 0x28
 bi_off_empty_end: u64 = 0x30
@@ -188,26 +82,22 @@ bi_off_untyped_end: u64 = 0xA0
 bi_off_untyped_list: u64 = 0xA8
 bi_untyped_desc_size: u64 = 16
 
-ascii_lf: u8 = 10
 ascii_zero: u8 = 48
 
 -- ============================================================================
--- Error Diagnostics, Allocator & Frame/CSlot Reclamation
+-- Allocators, Reclamation & Page-Table Helpers
 -- ============================================================================
 
--- Log an seL4 invocation failure to the debug console; silent on `no_error`.
 check_err: (ctx: []u8, err: u64) -> none =
     if err <> sel4.no_error then
         sel4.debug_print("[ERR] ")
         sel4.debug_print(ctx)
-        sel4.debug_print(": ")
+        sel4.debug_print(" failed: ")
         sel4.debug_print_dec(err)
         sel4.debug_print("\n")
     end if
 end check_err
 
--- Allocate a free root-CNode CSlot, preferring recycled slots from the CSlot pool
--- before bumping `next_slot`.
 alloc_slot: (st: u64) -> (slot: u64) =
     cp_cnt := sel4.read_u64(st + st_cslot_pool_cnt)
     if cp_cnt > 0 then
@@ -217,13 +107,9 @@ alloc_slot: (st: u64) -> (slot: u64) =
         return
     end if
     slot = sel4.read_u64(st + st_next_slot)
-    if slot >= sel4.read_u64(st + st_end_slot) then
-        sel4.debug_print("[ERR] root CSpace exhausted\n")
-    end if
     sel4.write_u64(st + st_next_slot, slot + 1)
 end alloc_slot
 
--- Return a deleted root-CNode CSlot to the recycled CSlot pool (if space remains).
 free_slot: (st: u64, slot: u64) -> none =
     cp_cnt := sel4.read_u64(st + st_cslot_pool_cnt)
     if cp_cnt < pool_max_entries then
@@ -232,19 +118,13 @@ free_slot: (st: u64, slot: u64) -> none =
     end if
 end free_slot
 
--- Retype a single kernel object of `(obj_type, size_bits)` from the primary RAM
--- untyped into a freshly allocated root CSlot.
 alloc_object: (st: u64, obj_type: u64, size_bits: u64) -> (cap: u64) =
     ipc_buf := sel4.read_u64(st + st_ipc_buf)
     ut := sel4.read_u64(st + st_ram_untyped)
     cap = alloc_slot(st)
-    err := sel4.untyped_retype(ipc_buf, ut, obj_type, size_bits, sel4.cap_init_cnode, 0, 0, cap, 1)
-    check_err("untyped_retype", err)
+    check_err("untyped_retype", sel4.untyped_retype(ipc_buf, ut, obj_type, size_bits, sel4.cap_init_cnode, 0, 0, cap, 1))
 end alloc_object
 
--- Allocate a 4 KiB frame, popping from the reclaimed frame pool when non-empty
--- and falling back to untyped retype. When `track` is true, records the frame
--- on the active foreground child's reclamation list.
 alloc_frame_reusable: (st: u64, track: bool) -> (frame: u64) =
     fp_cnt := sel4.read_u64(st + st_frame_pool_cnt)
     if fp_cnt > 0 then
@@ -263,8 +143,6 @@ alloc_frame_reusable: (st: u64, track: bool) -> (frame: u64) =
     end if
 end alloc_frame_reusable
 
--- Record a non-frame root CSlot (TCB, CNode, VSpace, or intermediate page table)
--- owned by the current foreground child so `reap_child` can delete and recycle it.
 track_child_cap: (st: u64, cap: u64) -> none =
     cl := sel4.read_u64(st + st_child_caps_len)
     if cl < pool_max_entries then
@@ -273,19 +151,15 @@ track_child_cap: (st: u64, cap: u64) -> none =
     end if
 end track_child_cap
 
--- Suspend a finished foreground child, unmap and recycle all of its tracked 4 KiB
--- frames into the reusable frame pool, and delete/recycle its CNode, VSpace,
--- intermediate page tables, and TCB CSlots.
 reap_child: (st: u64, tcb_cap: u64) -> none =
     ipc_buf := sel4.read_u64(st + st_ipc_buf)
-    check_err("tcb_suspend", sel4.tcb_suspend(ipc_buf, tcb_cap))
+    check_err("reap_suspend", sel4.tcb_suspend(ipc_buf, tcb_cap))
 
-    -- Unmap and recycle all tracked 4 KiB frames into the reusable frame pool.
     fl := sel4.read_u64(st + st_child_frames_len)
     mut i: u64 = 0
     while i < fl do
         frame := sel4.read_u64(pool_vaddr + pool_off_child_frames + (i * 8))
-        check_err("arm_page_unmap", sel4.arm_page_unmap(ipc_buf, frame))
+        check_err("reap_unmap", sel4.arm_page_unmap(ipc_buf, frame))
         fp_cnt := sel4.read_u64(st + st_frame_pool_cnt)
         if fp_cnt < pool_max_entries then
             sel4.write_u64(pool_vaddr + pool_off_frames + (fp_cnt * 8), frame)
@@ -296,21 +170,17 @@ reap_child: (st: u64, tcb_cap: u64) -> none =
     end while
     sel4.write_u64(st + st_child_frames_len, 0)
 
-    -- Delete child's TCB, CNode, VSpace, and page table caps and recycle their CSlots.
     cl := sel4.read_u64(st + st_child_caps_len)
     i = 0
     while i < cl do
         cap := sel4.read_u64(pool_vaddr + pool_off_child_caps + (i * 8))
-        check_err("cnode_delete", sel4.cnode_delete(ipc_buf, sel4.cap_init_cnode, cap, sel4.cspace_depth_root))
+        check_err("reap_delete", sel4.cnode_delete(ipc_buf, sel4.cap_init_cnode, cap, sel4.cspace_depth_root))
         free_slot(st, cap)
         i = i + 1
     end while
     sel4.write_u64(st + st_child_caps_len, 0)
 end reap_child
 
--- Map 4 KiB `frame` into `vspace` at `vaddr`, lazily allocating up to 4 levels
--- of intermediate ARMv8 page tables on `failed_lookup`. When `track_pt` is true,
--- newly allocated page tables are registered with `track_child_cap`.
 map_page_tracked: (st: u64, vspace: u64, frame: u64, vaddr: u64, rights: u64, attr: u64, track_pt: bool) -> (err: u64) =
     ipc_buf := sel4.read_u64(st + st_ipc_buf)
     err = sel4.arm_page_map(ipc_buf, frame, vspace, vaddr, rights, attr)
@@ -330,14 +200,10 @@ map_page_tracked: (st: u64, vspace: u64, frame: u64, vaddr: u64, rights: u64, at
     end while
 end map_page_tracked
 
--- Map 4 KiB `frame` into `vspace` at `vaddr` with default cacheable attributes
--- and untracked (permanent) intermediate page tables.
 map_page: (st: u64, vspace: u64, frame: u64, vaddr: u64, rights: u64) -> (err: u64) =
     err = map_page_tracked(st, vspace, frame, vaddr, rights, sel4.vm_attr_rw_xn, false)
 end map_page
 
--- Zero a 4 KiB frame via `elf_scratch_vaddr` so recycled stack/IPC frames never
--- leak previous process data.
 zero_frame: (st: u64, frame: u64) -> none =
     ipc_buf := sel4.read_u64(st + st_ipc_buf)
     check_err("zero_map", map_page(st, sel4.cap_init_vspace, frame, elf_scratch_vaddr, sel4.rights_rw))
@@ -349,614 +215,26 @@ zero_frame: (st: u64, frame: u64) -> none =
     check_err("zero_unmap", sel4.arm_page_unmap(ipc_buf, frame))
 end zero_frame
 
--- Compute the number of inline payload bytes actually transmitted in an IPC tag.
--- Message words `0..3` carry scalar registers; words `4..` hold inline payload bytes.
-ipc_recv_payload_bytes: (tag: u64) -> (bytes: u64) =
-    words := sel4.msg_info_length(tag)
-    if words <= 4 then
-        bytes = 0
-    else
-        bytes = (words - 4) * 8
-        if bytes > ipc.max_inline_bytes then
-            bytes = ipc.max_inline_bytes
-        end if
-    end if
-end ipc_recv_payload_bytes
-
 -- ============================================================================
--- Core Drivers & Services (`uartd`, `blkd`, `vfsd`)
+-- USTAR tar Initrd & W^X `.signet.caps` ELF64 Loader
 -- ============================================================================
 
--- Poll the PL011 TX FIFO until non-full and emit a single byte.
-pl011_putc: (ch: u8) -> none =
-    while (sel4.mmio_read_u32(pl011_vaddr + pl011_reg_fr) & pl011_fr_txff) <> 0 do
-    end while
-    sel4.mmio_write_u32(pl011_vaddr + pl011_reg_dr, u32(ch))
-end pl011_putc
-
---- PL011 serial console driver thread (`uartd`).
----
---- CSpace contract: slot 1 = `uart_ep` (receive/reply endpoint).
---- Protocol: serves `op_write` (up to `max_inline_bytes`), non-blocking
---- `op_read` (returns `status_would_block` when RX FIFO is empty), and `op_stat`.
-link(symbol: "uartd_entry")
-public uartd_entry: (ipc_buf: u64) -> none =
-    scratch := ipc_buf + sel4.ipc_scratch_offset
-    payload := ipc_buf + ipc.payload_offset
-    sel4.syscall_raw(sel4.sys_recv, service_cap_ep, 0, 0, 0, 0, 0, scratch)
-    while true do
-        op := sel4.read_u64(scratch + 16)
-        arg2 := sel4.read_u64(scratch + 32)
-        mut rep_st: u64 = ipc.status_invalid_op
-        mut rep_mr1: u64 = 0
-        mut rep_len: u64 = 2
-
-        if op == ipc.op_write then
-            recv_bytes := ipc_recv_payload_bytes(sel4.read_u64(scratch + 8))
-            mut n: u64 = arg2
-            if n > recv_bytes then
-                n = recv_bytes
-            end if
-            mut i: u64 = 0
-            while i < n do
-                pl011_putc(sel4.read_u8(payload + i))
-                i = i + 1
-            end while
-            rep_st = ipc.status_ok
-            rep_mr1 = n
-        end if
-        if op == ipc.op_read then
-            mut max_n: u64 = arg2
-            if max_n > ipc.max_inline_bytes then
-                max_n = ipc.max_inline_bytes
-            end if
-            mut count: u64 = 0
-            while count < max_n and (sel4.mmio_read_u32(pl011_vaddr + pl011_reg_fr) & pl011_fr_rxfe) == 0 do
-                ch := u8(sel4.mmio_read_u32(pl011_vaddr + pl011_reg_dr) & 0xFF)
-                sel4.write_u8(payload + count, ch)
-                count = count + 1
-            end while
-            if count == 0 then
-                rep_st = ipc.status_would_block
-            else
-                rep_st = ipc.status_ok
-                rep_mr1 = count
-                rep_len = ipc.inline_msg_len(count)
-            end if
-        end if
-        if op == ipc.op_stat then
-            rep_st = ipc.status_ok
-            rep_mr1 = stat_kind_device
-        end if
-
-        reply_tag := sel4.msg_info_new(0, 0, 0, rep_len)
-        sel4.syscall_raw(sel4.sys_reply_recv, service_cap_ep, reply_tag, rep_st, rep_mr1, 0, 0, scratch)
-    end while
-end uartd_entry
-
--- Resolve the entry address of `uartd_entry` via PC-relative addressing.
-get_uartd_addr: () -> (fn_addr: u64) =
-    fn_addr = assembler.block("adrp {r}, uartd_entry\nadd {r}, {r}, :lo12:uartd_entry", out r: u64 at general)
-end get_uartd_addr
-
--- Scan QEMU virt's 32 VirtIO-MMIO slots (`virtio_vaddr + slot * 0x200`) for a
--- modern (v2) `virtio-blk` device (device ID 2). Returns 0 if not found.
-virtio_blk_find: () -> (dev_base: u64) =
-    dev_base = 0
-    mut slot: u64 = 0
-    while slot < virtio_num_slots do
-        base := virtio_vaddr + (slot * virtio_slot_stride)
-        if sel4.mmio_read_u32(base + virtio_reg_magic) == virtio_magic and sel4.mmio_read_u32(base + virtio_reg_version) == virtio_version_modern and sel4.mmio_read_u32(base + virtio_reg_device_id) == virtio_dev_blk then
-            dev_base = base
-            return
-        end if
-        slot = slot + 1
-    end while
-end virtio_blk_find
-
--- Perform VirtIO 1.0+ MMIO initialization sequence on `dev` using the coherent
--- 4 KiB DMA page at `(blk_dma_vaddr, dma_paddr)` for queue 0 (8 descriptors).
-virtio_blk_init: (dev: u64, dma_paddr: u64) -> (ok: bool) =
-    sel4.mmio_write_u32(dev + virtio_reg_status, virtio_status_reset)
-    sel4.mmio_write_u32(dev + virtio_reg_status, virtio_status_ack)
-    sel4.mmio_write_u32(dev + virtio_reg_status, virtio_status_ack_driver)
-    -- Negotiate minimal modern feature set: VIRTIO_F_VERSION_1 (bit 32).
-    sel4.mmio_write_u32(dev + virtio_reg_driver_features_sel, 0)
-    sel4.mmio_write_u32(dev + virtio_reg_driver_features, 0)
-    sel4.mmio_write_u32(dev + virtio_reg_driver_features_sel, 1)
-    sel4.mmio_write_u32(dev + virtio_reg_driver_features, 1)
-    sel4.mmio_write_u32(dev + virtio_reg_status, virtio_status_ack_driver_feat)
-    if (sel4.mmio_read_u32(dev + virtio_reg_status) & virtio_status_features_ok) == 0 then
-        ok = false
-        return
-    end if
-    -- Zero descriptor table, available ring, used ring, and request header area.
-    mut z: u64 = 0
-    while z < 1024 do
-        sel4.write_u64(blk_dma_vaddr + z, 0)
-        z = z + 8
-    end while
-    sel4.dsb_sy()
-    sel4.mmio_write_u32(dev + virtio_reg_queue_sel, 0)
-    sel4.mmio_write_u32(dev + virtio_reg_queue_num, virtio_queue_size)
-    desc_p := dma_paddr + dma_off_desc
-    avail_p := dma_paddr + dma_off_avail
-    used_p := dma_paddr + dma_off_used
-    sel4.mmio_write_u32(dev + virtio_reg_queue_desc_low, u32(desc_p & 0xFFFFFFFF))
-    sel4.mmio_write_u32(dev + virtio_reg_queue_desc_high, u32(desc_p >> 32))
-    sel4.mmio_write_u32(dev + virtio_reg_queue_driver_low, u32(avail_p & 0xFFFFFFFF))
-    sel4.mmio_write_u32(dev + virtio_reg_queue_driver_high, u32(avail_p >> 32))
-    sel4.mmio_write_u32(dev + virtio_reg_queue_device_low, u32(used_p & 0xFFFFFFFF))
-    sel4.mmio_write_u32(dev + virtio_reg_queue_device_high, u32(used_p >> 32))
-    sel4.mmio_write_u32(dev + virtio_reg_queue_ready, 1)
-    sel4.mmio_write_u32(dev + virtio_reg_status, virtio_status_driver_ok_all)
-    ok = true
-end virtio_blk_init
-
--- Submit a synchronous 512-byte sector read (`is_write == 0`) or write
--- (`is_write == 1`) for `sector` using a 3-descriptor chain (header -> data -> status)
--- and poll the used ring until completion or timeout.
-virtio_blk_io: (dev: u64, dma_paddr: u64, is_write: u64, sector: u64) -> (ok: bool) =
-    sel4.write_u32(blk_dma_vaddr + dma_off_req, is_write)
-    sel4.write_u32(blk_dma_vaddr + dma_off_req + 4, 0)
-    sel4.write_u64(blk_dma_vaddr + dma_off_req + 8, sector)
-    sel4.write_u8(blk_dma_vaddr + dma_off_status, u8(0xFF))
-
-    -- Desc 0: 16-byte virtio_blk_req header (device-readable, chains to desc 1).
-    d0 := blk_dma_vaddr + dma_off_desc
-    sel4.write_u64(d0 + 0, dma_paddr + dma_off_req)
-    sel4.write_u32(d0 + 8, 16)
-    sel4.write_u16(d0 + 12, virtq_desc_f_next)
-    sel4.write_u16(d0 + 14, 1)
-
-    -- Desc 1: 512-byte data buffer (device-writable on read, chains to desc 2).
-    d1 := blk_dma_vaddr + dma_off_desc + 0x10
-    sel4.write_u64(d1 + 0, dma_paddr + dma_off_data)
-    sel4.write_u32(d1 + 8, blk_sector_size)
-    mut d1_flags: u64 = virtq_desc_f_next
-    if is_write == 0 then
-        d1_flags = virtq_desc_f_next | virtq_desc_f_write
-    end if
-    sel4.write_u16(d1 + 12, d1_flags)
-    sel4.write_u16(d1 + 14, 2)
-
-    -- Desc 2: 1-byte device-written completion status (terminal descriptor).
-    d2 := blk_dma_vaddr + dma_off_desc + 0x20
-    sel4.write_u64(d2 + 0, dma_paddr + dma_off_status)
-    sel4.write_u32(d2 + 8, 1)
-    sel4.write_u16(d2 + 12, virtq_desc_f_write)
-    sel4.write_u16(d2 + 14, 0)
-
-    -- Publish descriptor head 0 to the available ring and kick queue 0.
-    prev_used := sel4.read_u16(blk_dma_vaddr + dma_off_used + 2)
-    avail_idx := sel4.read_u16(blk_dma_vaddr + dma_off_avail + 2)
-    slot := avail_idx & virtio_queue_mask
-    sel4.write_u16(blk_dma_vaddr + dma_off_avail + 4 + (slot * 2), 0)
-    sel4.dsb_sy()
-    sel4.write_u16(blk_dma_vaddr + dma_off_avail + 2, (avail_idx + 1) & 0xFFFF)
-    sel4.dsb_sy()
-    sel4.mmio_write_u32(dev + virtio_reg_queue_notify, 0)
-
-    mut spins: u64 = 0
-    while sel4.read_u16(blk_dma_vaddr + dma_off_used + 2) == prev_used and spins < virtio_poll_limit do
-        sel4.dsb_sy()
-        spins = spins + 1
-    end while
-    sel4.dsb_sy()
-    isr := sel4.mmio_read_u32(dev + virtio_reg_interrupt_status)
-    if isr <> 0 then
-        sel4.mmio_write_u32(dev + virtio_reg_interrupt_ack, isr)
-    end if
-    ok = sel4.read_u16(blk_dma_vaddr + dma_off_used + 2) <> prev_used and sel4.read_u8(blk_dma_vaddr + dma_off_status) == u8(0)
-end virtio_blk_io
-
---- Isolated VirtIO-blk block device driver thread (`blkd`).
----
---- CSpace contract: slot 1 = `blk_ep` (receive/reply endpoint).
---- Precondition: root task has mapped the VirtIO MMIO region at `virtio_vaddr`,
---- mapped a device-memory DMA page at `blk_dma_vaddr`, and stored its physical
---- address at `blk_dma_vaddr + dma_off_paddr`.
---- Protocol: serves 512-byte sector `op_read` (`mr1 = sector`, `mr2 = len`),
---- `op_write` (zero-padding short writes to 512 bytes), and `op_stat`.
-link(symbol: "blkd_entry")
-public blkd_entry: (ipc_buf: u64) -> none =
-    dma_paddr := sel4.read_u64(blk_dma_vaddr + dma_off_paddr)
-    dev := virtio_blk_find()
-    mut ready := false
-    if dev <> 0 then
-        ready = virtio_blk_init(dev, dma_paddr)
-    end if
-    scratch := ipc_buf + sel4.ipc_scratch_offset
-    payload := ipc_buf + ipc.payload_offset
-    sel4.syscall_raw(sel4.sys_recv, service_cap_ep, 0, 0, 0, 0, 0, scratch)
-    while true do
-        op := sel4.read_u64(scratch + 16)
-        sector := sel4.read_u64(scratch + 24)
-        length := sel4.read_u64(scratch + 32)
-        mut rep_st: u64 = ipc.status_invalid_op
-        mut rep_mr1: u64 = 0
-        mut rep_len: u64 = 2
-
-        if ready then
-            if op == ipc.op_read then
-                mut n: u64 = length
-                if n > blk_sector_size then
-                    n = blk_sector_size
-                end if
-                if virtio_blk_io(dev, dma_paddr, 0, sector) then
-                    mut i: u64 = 0
-                    while i < n do
-                        sel4.write_u8(payload + i, sel4.read_u8(blk_dma_vaddr + dma_off_data + i))
-                        i = i + 1
-                    end while
-                    rep_st = ipc.status_ok
-                    rep_mr1 = n
-                    rep_len = ipc.inline_msg_len(n)
-                else
-                    rep_st = ipc.status_io_err
-                end if
-            end if
-            if op == ipc.op_write then
-                recv_bytes := ipc_recv_payload_bytes(sel4.read_u64(scratch + 8))
-                mut n: u64 = length
-                if n > blk_sector_size then
-                    n = blk_sector_size
-                end if
-                if n > recv_bytes then
-                    n = recv_bytes
-                end if
-                mut i: u64 = 0
-                while i < blk_sector_size do
-                    if i < n then
-                        sel4.write_u8(blk_dma_vaddr + dma_off_data + i, sel4.read_u8(payload + i))
-                    else
-                        sel4.write_u8(blk_dma_vaddr + dma_off_data + i, u8(0))
-                    end if
-                    i = i + 1
-                end while
-                if virtio_blk_io(dev, dma_paddr, 1, sector) then
-                    rep_st = ipc.status_ok
-                    rep_mr1 = n
-                else
-                    rep_st = ipc.status_io_err
-                end if
-            end if
-            if op == ipc.op_stat then
-                rep_st = ipc.status_ok
-                rep_mr1 = stat_kind_device
-            end if
-        else
-            rep_st = ipc.status_io_err
-        end if
-
-        rep_tag := sel4.msg_info_new(0, 0, 0, rep_len)
-        sel4.syscall_raw(sel4.sys_reply_recv, service_cap_ep, rep_tag, rep_st, rep_mr1, 0, 0, scratch)
-    end while
-end blkd_entry
-
--- Resolve the entry address of `blkd_entry` via PC-relative addressing.
-get_blkd_addr: () -> (fn_addr: u64) =
-    fn_addr = assembler.block("adrp {r}, blkd_entry\nadd {r}, {r}, :lo12:blkd_entry", out r: u64 at general)
-end get_blkd_addr
-
--- Populate in-memory VFS file slot `slot_idx` (`0..15`) with `name` and `content`.
-vfs_seed_file: (slot_idx: u64, name: []u8, content: []u8) -> none =
-    base := vfs_vaddr + (slot_idx * vfs_slot_stride)
-    sel4.write_u64(base + vfs_off_used, 1)
-    sel4.write_u64(base + vfs_off_data_len, u64(lenof content))
-    sel4.write_u64(base + vfs_off_name_len, u64(lenof name))
-    mut i: usize = 0
-    while i < lenof name do
-        sel4.write_u8(base + vfs_off_name + u64(i), name[i])
-        i = i + 1
-    end while
-    i = 0
-    while i < lenof content do
-        sel4.write_u8(base + vfs_off_data + u64(i), content[i])
-        i = i + 1
-    end while
-end vfs_seed_file
-
--- Read 512-byte `sector` from `blkd` (CSlot `vfs_cap_blk`) into `dst_addr`.
-vfs_blk_read_sector: (ipc_buf: u64, sector: u64, dst_addr: u64) -> (ok: bool) =
-    scratch := ipc_buf + sel4.ipc_scratch_offset
-    payload := ipc_buf + ipc.payload_offset
-    tag := sel4.msg_info_new(0, 0, 0, 3)
-    sel4.syscall_raw(sel4.sys_call, vfs_cap_blk, tag, ipc.op_read, sector, blk_sector_size, 0, scratch)
-    if sel4.read_u64(scratch + 16) == ipc.status_ok then
-        mut i: u64 = 0
-        while i < blk_sector_size do
-            sel4.write_u8(dst_addr + i, sel4.read_u8(payload + i))
-            i = i + 1
-        end while
-        ok = true
-    else
-        ok = false
-    end if
-end vfs_blk_read_sector
-
--- Write 512 bytes from `src_addr` to `sector` via `blkd` (CSlot `vfs_cap_blk`).
-vfs_blk_write_sector: (ipc_buf: u64, sector: u64, src_addr: u64) -> (ok: bool) =
-    scratch := ipc_buf + sel4.ipc_scratch_offset
-    payload := ipc_buf + ipc.payload_offset
-    mut i: u64 = 0
-    while i < blk_sector_size do
-        sel4.write_u8(payload + i, sel4.read_u8(src_addr + i))
-        i = i + 1
-    end while
-    tag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(blk_sector_size))
-    sel4.syscall_raw(sel4.sys_call, vfs_cap_blk, tag, ipc.op_write, sector, blk_sector_size, 0, scratch)
-    ok = sel4.read_u64(scratch + 16) == ipc.status_ok
-end vfs_blk_write_sector
-
--- Persist the two 512-byte sectors of VFS file slot `slot_idx` to disk.
--- Returns true only if both sector writes succeed.
-vfs_flush_slot: (ipc_buf: u64, slot_idx: u64) -> (ok: bool) =
-    base := vfs_vaddr + (slot_idx * vfs_slot_stride)
-    sec0 := 1 + (slot_idx * 2)
-    w0 := vfs_blk_write_sector(ipc_buf, sec0, base)
-    w1 := vfs_blk_write_sector(ipc_buf, sec0 + 1, base + blk_sector_size)
-    ok = w0 and w1
-end vfs_flush_slot
-
---- Persistent VFS & synthetic `/proc` server thread (`vfsd`).
----
---- CSpace contract:
----   slot 1 = `vfs_ep` (receive-only endpoint; client badges encode rights:
----            bit 0 = Read, bit 1 = Write)
----   slot 2 = `blk_ep` (`blkd` client RPC capability for sector persistence)
---- Protocol:
----   - `op_list`:  requires Read right; returns newline-delimited active filenames.
----   - `op_read`:  requires Read right; `mr1 = name_len`, payload = name.
----   - `op_write`: requires Write right; `mr1 = name_len`, `mr2 = data_len`,
----                 payload = `<name><data>`; validates all bounds and flushes to disk.
-link(symbol: "vfsd_entry")
-public vfsd_entry: (ipc_buf: u64) -> none =
-    sb_buf := ipc_buf + vfs_sb_buf_offset
-    mut disk_available := false
-    mut loaded := false
-    if vfs_blk_read_sector(ipc_buf, 0, sb_buf) then
-        disk_available = true
-        if sel4.read_u64(sb_buf + 0) == vfs_super_magic then
-            mut s: u64 = 0
-            while s < vfs_max_files do
-                base := vfs_vaddr + (s * vfs_slot_stride)
-                sec0 := 1 + (s * 2)
-                r0 := vfs_blk_read_sector(ipc_buf, sec0, base)
-                r1 := vfs_blk_read_sector(ipc_buf, sec0 + 1, base + blk_sector_size)
-                if not r0 or not r1 then
-                    sel4.write_u64(base + vfs_off_used, 0)
-                else
-                    -- Sanitize untrusted on-disk lengths so corrupted media cannot OOB-read.
-                    if sel4.read_u64(base + vfs_off_name_len) > vfs_max_name_len then
-                        sel4.write_u64(base + vfs_off_name_len, vfs_max_name_len)
-                    end if
-                    if sel4.read_u64(base + vfs_off_data_len) > vfs_max_data_len then
-                        sel4.write_u64(base + vfs_off_data_len, vfs_max_data_len)
-                    end if
-                end if
-                s = s + 1
-            end while
-            loaded = true
-        end if
-    end if
-    if not loaded then
-        vfs_seed_file(0, "README.txt", "Welcome to Signet! Capability-native aarch64 OS written in Landin atop raw seL4.\n")
-        vfs_seed_file(1, "hello.ldn", "public main: () -> (code: i32) = code = 0 end main\n")
-        -- Only format sector 0 when disk read succeeded and showed an unformatted superblock;
-        -- never overwrite disk on an I/O read failure.
-        if disk_available then
-            mut z: u64 = 0
-            while z < blk_sector_size do
-                sel4.write_u64(sb_buf + z, 0)
-                z = z + 8
-            end while
-            sel4.write_u64(sb_buf + 0, vfs_super_magic)
-            sel4.write_u64(sb_buf + 8, 1)
-            sel4.write_u64(sb_buf + 16, vfs_max_files)
-            _ = vfs_blk_write_sector(ipc_buf, 0, sb_buf)
-            _ = vfs_flush_slot(ipc_buf, 0)
-            _ = vfs_flush_slot(ipc_buf, 1)
-        end if
-    end if
-
-    -- Refresh synthetic `/proc/caps` view on every boot (slot 2, in-memory).
-    vfs_seed_file(2, "proc/caps", "Process    Isolation & Attenuated CSpace\n  uartd    slot 1 = uart_ep(R) (PL011 MMIO 0x09000000)\n  blkd     slot 1 = blk_ep(R)  (virtio-blk MMIO 0x0A000000 + DMA)\n  vfsd     slot 1 = vfs_ep(R), slot 2 = blk_ep(Call) (persistent VFS + /proc)\n  shell    [ELF64 VSpace W^X] .signet.caps: uart, vfs(RW), vfs(RO), procmgr, blk\n  hello    [ELF64 VSpace W^X] .signet.caps: uart, done, fault_ep\n  edit     [ELF64 VSpace W^X] .signet.caps: uart, vfs(RW & policy), done, fault_ep\n")
-
-    scratch := ipc_buf + sel4.ipc_scratch_offset
-    payload := ipc_buf + ipc.payload_offset
-    sel4.syscall_raw(sel4.sys_recv, service_cap_ep, 0, 0, 0, 0, 0, scratch)
-    while true do
-        badge := sel4.read_u64(scratch + 0)
-        recv_bytes := ipc_recv_payload_bytes(sel4.read_u64(scratch + 8))
-        op := sel4.read_u64(scratch + 16)
-        arg1 := sel4.read_u64(scratch + 24)
-        arg2 := sel4.read_u64(scratch + 32)
-        mut rep_st: u64 = ipc.status_invalid_op
-        mut rep_mr1: u64 = 0
-        mut rep_len: u64 = 2
-
-        if op == ipc.op_list then
-            if (badge & ipc.cap_right_ro) == 0 then
-                rep_st = ipc.status_perm_denied
-            else
-                mut out_pos: u64 = 0
-                mut s: u64 = 0
-                while s < vfs_max_files do
-                    base := vfs_vaddr + (s * vfs_slot_stride)
-                    if sel4.read_u64(base + vfs_off_used) <> 0 then
-                        nlen := sel4.read_u64(base + vfs_off_name_len)
-                        mut k: u64 = 0
-                        while k < nlen and k < vfs_max_name_len and out_pos < vfs_list_limit do
-                            sel4.write_u8(payload + out_pos, sel4.read_u8(base + vfs_off_name + k))
-                            out_pos = out_pos + 1
-                            k = k + 1
-                        end while
-                        sel4.write_u8(payload + out_pos, ascii_lf)
-                        out_pos = out_pos + 1
-                    end if
-                    s = s + 1
-                end while
-                rep_st = ipc.status_ok
-                rep_mr1 = out_pos
-                rep_len = ipc.inline_msg_len(out_pos)
-            end if
-        end if
-
-        if op == ipc.op_read then
-            if (badge & ipc.cap_right_ro) == 0 then
-                rep_st = ipc.status_perm_denied
-            else
-                name_len := arg1
-                if name_len == 0 or name_len > vfs_max_name_len or name_len > recv_bytes then
-                    rep_st = ipc.status_not_found
-                else
-                    rep_st = ipc.status_not_found
-                    mut s: u64 = 0
-                    while s < vfs_max_files do
-                        base := vfs_vaddr + (s * vfs_slot_stride)
-                        if sel4.read_u64(base + vfs_off_used) <> 0 then
-                            if ipc.mem_eq(payload, name_len, base + vfs_off_name, sel4.read_u64(base + vfs_off_name_len)) then
-                                dlen := sel4.read_u64(base + vfs_off_data_len)
-                                mut k: u64 = 0
-                                while k < dlen and k < vfs_max_data_len and k < ipc.max_inline_bytes do
-                                    sel4.write_u8(payload + k, sel4.read_u8(base + vfs_off_data + k))
-                                    k = k + 1
-                                end while
-                                rep_st = ipc.status_ok
-                                rep_mr1 = k
-                                rep_len = ipc.inline_msg_len(k)
-                                s = vfs_max_files
-                            end if
-                        end if
-                        s = s + 1
-                    end while
-                end if
-            end if
-        end if
-
-        if op == ipc.op_write then
-            if (badge & ipc.cap_right_wo) == 0 then
-                rep_st = ipc.status_perm_denied
-            else
-                name_len := arg1
-                data_len := arg2
-                -- Strictly validate name_len, data_len, and total payload before indexing!
-                if name_len == 0 or name_len > vfs_max_name_len or data_len > vfs_max_data_len or (name_len + data_len) > recv_bytes then
-                    rep_st = ipc.status_invalid_op
-                else
-                    mut target: u64 = vfs_max_files
-                    mut first_free: u64 = vfs_max_files
-                    mut s: u64 = 0
-                    while s < vfs_max_files do
-                        base := vfs_vaddr + (s * vfs_slot_stride)
-                        if sel4.read_u64(base + vfs_off_used) <> 0 then
-                            if ipc.mem_eq(payload, name_len, base + vfs_off_name, sel4.read_u64(base + vfs_off_name_len)) then
-                                target = s
-                                s = vfs_max_files
-                            end if
-                        else
-                            if first_free == vfs_max_files then
-                                first_free = s
-                            end if
-                        end if
-                        s = s + 1
-                    end while
-                    if target == vfs_max_files then
-                        target = first_free
-                    end if
-                    if target < vfs_max_files then
-                        base := vfs_vaddr + (target * vfs_slot_stride)
-                        mut i: u64 = 0
-                        while i < name_len do
-                            sel4.write_u8(base + vfs_off_name + i, sel4.read_u8(payload + i))
-                            i = i + 1
-                        end while
-                        mut j: u64 = 0
-                        while j < data_len do
-                            sel4.write_u8(base + vfs_off_data + j, sel4.read_u8(payload + name_len + j))
-                            j = j + 1
-                        end while
-                        sel4.write_u64(base + vfs_off_used, 1)
-                        sel4.write_u64(base + vfs_off_data_len, data_len)
-                        sel4.write_u64(base + vfs_off_name_len, name_len)
-                        if not disk_available or vfs_flush_slot(ipc_buf, target) then
-                            rep_st = ipc.status_ok
-                            rep_mr1 = data_len
-                        else
-                            rep_st = ipc.status_io_err
-                        end if
-                    else
-                        rep_st = ipc.status_invalid_op
-                    end if
-                end if
-            end if
-        end if
-
-        reply_tag := sel4.msg_info_new(0, 0, 0, rep_len)
-        sel4.syscall_raw(sel4.sys_reply_recv, service_cap_ep, reply_tag, rep_st, rep_mr1, 0, 0, scratch)
-    end while
-end vfsd_entry
-
--- Resolve the entry address of `vfsd_entry` via PC-relative addressing.
-get_vfsd_addr: () -> (fn_addr: u64) =
-    fn_addr = assembler.block("adrp {r}, vfsd_entry\nadd {r}, {r}, :lo12:vfsd_entry", out r: u64 at general)
-end get_vfsd_addr
-
--- ============================================================================
--- USTAR tar Initrd & `.signet.caps` ELF64 Loader
--- ============================================================================
-
--- Return start virtual address of the linker-embedded `initrd.tar` archive.
 get_initrd_start: () -> (fn_addr: u64) =
     fn_addr = assembler.block("adrp {r}, _binary_initrd_tar_start\nadd {r}, {r}, :lo12:_binary_initrd_tar_start", out r: u64 at general)
 end get_initrd_start
 
--- Return exclusive end virtual address of the embedded `initrd.tar` archive.
 get_initrd_end: () -> (fn_addr: u64) =
     fn_addr = assembler.block("adrp {r}, _binary_initrd_tar_end\nadd {r}, {r}, :lo12:_binary_initrd_tar_end", out r: u64 at general)
 end get_initrd_end
 
--- Spawn an in-root-VSpace service thread at `entry_pc` with its own attenuated
--- CNode (`cnode_cap`, radix `cnode_bits`), private 4 KiB IPC page, and 4 KiB stack
--- separated by an unmapped guard page.
-spawn_thread: (st: u64, entry_pc: u64, cnode_cap: u64, cnode_bits: u64) -> (tcb_cap: u64) =
-    ipc_buf := sel4.read_u64(st + st_ipc_buf)
-    tcb_cap = alloc_object(st, sel4.obj_tcb, sel4.obj_tcb_bits)
-    child_ipc_frame := alloc_object(st, sel4.obj_small_page, sel4.obj_small_page_bits)
-    child_stack_frame := alloc_object(st, sel4.obj_small_page, sel4.obj_small_page_bits)
-    vaddr_base := sel4.read_u64(st + st_next_vaddr)
-    child_ipc_vaddr := vaddr_base
-    child_stack_vaddr := vaddr_base + 0x2000
-    sel4.write_u64(st + st_next_vaddr, vaddr_base + 0x4000)
-
-    check_err("map_thread_ipc", map_page(st, sel4.cap_init_vspace, child_ipc_frame, child_ipc_vaddr, sel4.rights_rw))
-    check_err("map_thread_stack", map_page(st, sel4.cap_init_vspace, child_stack_frame, child_stack_vaddr, sel4.rights_rw))
-    check_err("tcb_configure", sel4.tcb_configure(ipc_buf, tcb_cap, 0, cnode_cap, sel4.cspace_depth_root - cnode_bits, sel4.cap_init_vspace, child_ipc_vaddr, child_ipc_frame))
-    check_err("tcb_set_priority", sel4.tcb_set_priority(ipc_buf, tcb_cap, sel4.cap_init_tcb, sel4.max_priority))
-    check_err("tcb_write_registers", sel4.tcb_write_registers(ipc_buf, tcb_cap, 1, entry_pc, child_stack_vaddr + child_stack_top_offset, child_ipc_vaddr))
-end spawn_thread
-
--- Load an ELF64 binary at `elf_base` into a fresh isolated ARMv8 VSpace and
--- 16-slot attenuated CNode populated strictly from its `PT_SIGNET_CAPS`
--- manifest intersected with the caller's policy (`allowed_vfs_rights`).
---
--- Parameters:
---   `uart_ep`, `vfs_ep`, `procmgr_ep`, `blk_ep`, `done_ep`:
---       Root-CSpace endpoint capabilities offered to this child (0 = withheld).
---   `allowed_vfs_rights`:
---       Policy bitmask (`ipc.cap_right_ro` / `cap_right_rw`) ANDed with the
---       manifest's requested VFS rights and stamped as the minted endpoint badge.
---   `track_reclaim`:
---       When true, resets and populates the foreground-child frame/cap lists so
---       `reap_child` can reclaim all resources upon completion.
---
--- Returns the new child's TCB capability slot in root CSpace, or `0` on invalid ELF.
-spawn_elf_manifest: (st: u64, elf_base: u64, uart_ep: u64, vfs_ep: u64, procmgr_ep: u64, blk_ep: u64, done_ep: u64, allowed_vfs_rights: u64, track_reclaim: bool) -> (tcb_cap: u64) =
+-- Load an ELF64 binary into a fresh W^X VSpace and `.signet.caps` attenuated CNode.
+-- If `resume_now` is false, the TCB is left suspended and `(st_last_vspace, st_last_cnode)`
+-- are populated so the caller can map device/backing frames or bind IRQs before resuming.
+load_elf_manifest: (st: u64, elf_base: u64, service_ep: u64, irq_cap: u64, uart_ep: u64, vfs_ep: u64, procmgr_ep: u64, blk_ep: u64, ninep_ep: u64, done_ep: u64, allowed_vfs_rights: u64, track_reclaim: bool, resume_now: bool) -> (tcb_cap: u64) =
     ipc_buf := sel4.read_u64(st + st_ipc_buf)
     tcb_cap = 0
     if elf_base == 0 or sel4.read_u32(elf_base) <> elf_magic_le then
-        sel4.debug_print("[ERR] spawn_elf: invalid ELF\n")
+        sel4.debug_print("[ERR] load_elf: invalid ELF\n")
         return
     end if
 
@@ -972,6 +250,8 @@ spawn_elf_manifest: (st: u64, elf_base: u64, uart_ep: u64, vfs_ep: u64, procmgr_
 
     cnode_cap := alloc_object(st, sel4.obj_cnode, child_cnode_bits)
     new_vspace := alloc_object(st, sel4.obj_vspace, sel4.obj_small_page_bits)
+    sel4.write_u64(st + st_last_vspace, new_vspace)
+    sel4.write_u64(st + st_last_cnode, cnode_cap)
     if track_reclaim then
         track_child_cap(st, cnode_cap)
         track_child_cap(st, new_vspace)
@@ -988,9 +268,6 @@ spawn_elf_manifest: (st: u64, elf_base: u64, uart_ep: u64, vfs_ep: u64, procmgr_
         p_filesz := sel4.read_u64(ph + ph_off_filesz)
         p_memsz := sel4.read_u64(ph + ph_off_memsz)
 
-        -- Parse `.signet.caps` manifest and mint strictly least-privilege client rights:
-        --   RPC endpoints -> `rights_call` (Write | GrantReply, NO Read -> cannot hijack!)
-        --   DONE endpoint -> `rights_write` (Write-only)
         if p_type == ipc.pt_signet_caps then
             hdr := elf_base + p_offset
             if sel4.read_u32(hdr + 0) == ipc.signet_caps_magic and sel4.read_u32(hdr + 4) == ipc.manifest_version then
@@ -1020,16 +297,27 @@ spawn_elf_manifest: (st: u64, elf_base: u64, uart_ep: u64, vfs_ep: u64, procmgr_
                         if cap_id == ipc.cap_id_blk and blk_ep <> 0 then
                             check_err("mint_blk", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, blk_ep, sel4.cspace_depth_root, sel4.rights_call, 0))
                         end if
+                        if cap_id == ipc.cap_id_service_ep and service_ep <> 0 then
+                            check_err("mint_srv_ep", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, service_ep, sel4.cspace_depth_root, sel4.rights_read, 0))
+                        end if
+                        if cap_id == ipc.cap_id_irq and irq_cap <> 0 then
+                            check_err("mint_irq", sel4.cnode_copy(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, irq_cap, sel4.cspace_depth_root, sel4.rights_all))
+                        end if
+                        if cap_id == ipc.cap_id_self_cnode then
+                            check_err("mint_self_cn", sel4.cnode_copy(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, cnode_cap, sel4.cspace_depth_root, sel4.rights_all))
+                        end if
+                        if cap_id == ipc.cap_id_ninep and ninep_ep <> 0 then
+                            check_err("mint_ninep", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ninep_ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                        end if
                     end if
                     ci = ci + 1
                 end while
             end if
         end if
 
-        -- Map each 4 KiB page of a `PT_LOAD` segment with strict W^X and I-cache unification.
         if p_type == ipc.pt_load then
             if (p_flags & (pf_write | pf_exec)) == (pf_write | pf_exec) then
-                sel4.debug_print("[ERR] spawn_elf: rejected W+X PT_LOAD segment\n")
+                sel4.debug_print("[ERR] load_elf: rejected W+X segment\n")
                 return
             end if
             is_exec := (p_flags & pf_exec) <> 0
@@ -1077,7 +365,6 @@ spawn_elf_manifest: (st: u64, elf_base: u64, uart_ep: u64, vfs_ep: u64, procmgr_
         ph_i = ph_i + 1
     end while
 
-    -- Zero and map child IPC page and 4 KiB stack with ExecuteNever (W^X).
     child_ipc_frame := alloc_frame_reusable(st, track_reclaim)
     child_stack_frame := alloc_frame_reusable(st, track_reclaim)
     zero_frame(st, child_ipc_frame)
@@ -1085,7 +372,6 @@ spawn_elf_manifest: (st: u64, elf_base: u64, uart_ep: u64, vfs_ep: u64, procmgr_
     check_err("map_child_ipc", map_page_tracked(st, new_vspace, child_ipc_frame, child_ipc_vaddr_default, sel4.rights_rw, sel4.vm_attr_rw_xn, track_reclaim))
     check_err("map_child_stack", map_page_tracked(st, new_vspace, child_stack_frame, child_stack_vaddr_default, sel4.rights_rw, sel4.vm_attr_rw_xn, track_reclaim))
 
-    -- Configure a badged fault endpoint on tracked children so faults never deadlock procmgr.
     mut fault_ep_cptr: u64 = 0
     if track_reclaim and done_ep <> 0 then
         check_err("mint_fault_ep", sel4.cnode_mint(ipc_buf, cnode_cap, child_cap_fault, child_cnode_bits, sel4.cap_init_cnode, done_ep, sel4.cspace_depth_root, sel4.rights_call, child_fault_badge))
@@ -1098,16 +384,18 @@ spawn_elf_manifest: (st: u64, elf_base: u64, uart_ep: u64, vfs_ep: u64, procmgr_
     end if
     check_err("child_tcb_configure", sel4.tcb_configure(ipc_buf, tcb_cap, fault_ep_cptr, cnode_cap, sel4.cspace_depth_root - child_cnode_bits, new_vspace, child_ipc_vaddr_default, child_ipc_frame))
     check_err("child_tcb_prio", sel4.tcb_set_priority(ipc_buf, tcb_cap, sel4.cap_init_tcb, sel4.max_priority))
-    check_err("child_tcb_regs", sel4.tcb_write_registers(ipc_buf, tcb_cap, 1, e_entry, child_stack_vaddr_default + child_stack_top_offset, child_ipc_vaddr_default))
+    mut res_bit: u64 = 0
+    if resume_now then
+        res_bit = 1
+    end if
+    check_err("child_tcb_regs", sel4.tcb_write_registers(ipc_buf, tcb_cap, res_bit, e_entry, child_stack_vaddr_default + child_stack_top_offset, child_ipc_vaddr_default))
     sel4.write_u64(st + st_spawned_cnt, sel4.read_u64(st + st_spawned_cnt) + 1)
-end spawn_elf_manifest
+end load_elf_manifest
 
 -- ============================================================================
--- BootInfo Device & DMA Helpers
+-- BootInfo Device & DMA Delegation Helpers (mapped ONLY into target driver VSpaces)
 -- ============================================================================
 
--- Scan `seL4_BootInfo.untypedList` for the largest normal-RAM (`isDevice == 0`)
--- untyped capability and return its root CSlot (0 if none found).
 find_largest_ram_untyped: (bi: u64) -> (best_cap: u64) =
     ut_start := sel4.read_u64(bi + bi_off_untyped_start)
     ut_end := sel4.read_u64(bi + bi_off_untyped_end)
@@ -1127,10 +415,9 @@ find_largest_ram_untyped: (bi: u64) -> (best_cap: u64) =
     end while
 end find_largest_ram_untyped
 
--- Locate the device untyped covering `[target_paddr, target_paddr + num_pages*4096)`,
--- advance its watermark to `target_paddr`, retype `num_pages` frames, and map
--- them with Device-nGnRnE attributes at `dst_vaddr` in the root VSpace.
-map_device_range: (st: u64, bi: u64, target_paddr: u64, num_pages: u64, dst_vaddr: u64) -> (ok: bool) =
+-- Retype `num_pages` device MMIO frames starting at `target_paddr` into root CSlots
+-- and store their CSlot numbers at `out_caps_addr[0..num_pages-1]`.
+retype_device_frames: (st: u64, bi: u64, target_paddr: u64, num_pages: u64, out_caps_addr: u64) -> (ok: bool) =
     ipc_buf := sel4.read_u64(st + st_ipc_buf)
     ut_start := sel4.read_u64(bi + bi_off_untyped_start)
     ut_end := sel4.read_u64(bi + bi_off_untyped_end)
@@ -1147,14 +434,14 @@ map_device_range: (st: u64, bi: u64, target_paddr: u64, num_pages: u64, dst_vadd
             mut cur := paddr
             while cur < target_paddr do
                 skip := alloc_slot(st)
-                check_err("skip_device_page", sel4.untyped_retype(ipc_buf, ut_cap, sel4.obj_small_page, sel4.obj_small_page_bits, sel4.cap_init_cnode, 0, 0, skip, 1))
+                check_err("skip_dev", sel4.untyped_retype(ipc_buf, ut_cap, sel4.obj_small_page, sel4.obj_small_page_bits, sel4.cap_init_cnode, 0, 0, skip, 1))
                 cur = cur + sel4.page_size
             end while
             mut p: u64 = 0
             while p < num_pages do
                 frame := alloc_slot(st)
-                check_err("retype_device_page", sel4.untyped_retype(ipc_buf, ut_cap, sel4.obj_small_page, sel4.obj_small_page_bits, sel4.cap_init_cnode, 0, 0, frame, 1))
-                check_err("map_device_page", map_page_tracked(st, sel4.cap_init_vspace, frame, dst_vaddr + (p * sel4.page_size), sel4.rights_rw, sel4.vm_attr_device, false))
+                check_err("retype_dev", sel4.untyped_retype(ipc_buf, ut_cap, sel4.obj_small_page, sel4.obj_small_page_bits, sel4.cap_init_cnode, 0, 0, frame, 1))
+                sel4.write_u64(out_caps_addr + (p * 8), frame)
                 p = p + 1
             end while
             ok = true
@@ -1162,12 +449,24 @@ map_device_range: (st: u64, bi: u64, target_paddr: u64, num_pages: u64, dst_vadd
         end if
         i = i + 1
     end while
-end map_device_range
+end retype_device_frames
 
--- Allocate a single 4 KiB DMA page from an unused secondary RAM untyped (whose
--- first retyped page is guaranteed to sit at `desc.paddr`), map it uncached
--- (`vm_attr_device`) at `dst_vaddr`, and return its physical address (0 on failure).
-alloc_dma_page: (st: u64, bi: u64, dst_vaddr: u64) -> (dma_paddr: u64) =
+-- Map `num_pages` copied device frame caps from `caps_addr` into `target_vspace` at `dst_vaddr`.
+map_device_copies_to_vspace: (st: u64, target_vspace: u64, caps_addr: u64, num_pages: u64, dst_vaddr: u64) -> none =
+    ipc_buf := sel4.read_u64(st + st_ipc_buf)
+    mut p: u64 = 0
+    while p < num_pages do
+        orig := sel4.read_u64(caps_addr + (p * 8))
+        dup := alloc_slot(st)
+        check_err("copy_dev_frame", sel4.cnode_copy(ipc_buf, sel4.cap_init_cnode, dup, sel4.cspace_depth_root, sel4.cap_init_cnode, orig, sel4.cspace_depth_root, sel4.rights_all))
+        check_err("map_dev_drv", map_page_tracked(st, target_vspace, dup, dst_vaddr + (p * sel4.page_size), sel4.rights_rw, sel4.vm_attr_device, false))
+        p = p + 1
+    end while
+end map_device_copies_to_vspace
+
+-- Allocate a 4 KiB DMA page from an unused secondary RAM untyped, write its physical
+-- address to `+dma_off_paddr`, unmap from root, and map ONLY into `target_vspace` at `dma_vaddr`.
+alloc_dma_for_vspace: (st: u64, bi: u64, target_vspace: u64) -> (dma_paddr: u64) =
     ipc_buf := sel4.read_u64(st + st_ipc_buf)
     main_ut := sel4.read_u64(st + st_ram_untyped)
     used_dma_ut := sel4.read_u64(st + st_dma_used_ut)
@@ -1183,17 +482,20 @@ alloc_dma_page: (st: u64, bi: u64, dst_vaddr: u64) -> (dma_paddr: u64) =
         if sel4.read_u8(desc + 9) == 0 and ut_cap <> main_ut and ut_cap > used_dma_ut and u64(sel4.read_u8(desc + 8)) >= sel4.obj_small_page_bits then
             frame := alloc_slot(st)
             if sel4.untyped_retype(ipc_buf, ut_cap, sel4.obj_small_page, sel4.obj_small_page_bits, sel4.cap_init_cnode, 0, 0, frame, 1) == sel4.no_error then
-                check_err("map_dma_page", map_page_tracked(st, sel4.cap_init_vspace, frame, dst_vaddr, sel4.rights_rw, sel4.vm_attr_device, false))
+                paddr := sel4.read_u64(desc)
+                check_err("dma_stage_map", map_page_tracked(st, sel4.cap_init_vspace, frame, elf_scratch_vaddr, sel4.rights_rw, sel4.vm_attr_device, false))
+                sel4.write_u64(elf_scratch_vaddr + dma_off_paddr, paddr)
+                check_err("dma_stage_unmap", sel4.arm_page_unmap(ipc_buf, frame))
+                check_err("dma_drv_map", map_page_tracked(st, target_vspace, frame, dma_vaddr, sel4.rights_rw, sel4.vm_attr_device, false))
                 sel4.write_u64(st + st_dma_used_ut, ut_cap)
-                dma_paddr = sel4.read_u64(desc)
+                dma_paddr = paddr
                 return
             end if
         end if
         i = i + 1
     end while
-end alloc_dma_page
+end alloc_dma_for_vspace
 
--- Append byte slice `s` into raw memory at `dst + pos`, returning the new offset.
 append_str: (dst: u64, pos: u64, s: []u8) -> (next_pos: u64) =
     mut p := pos
     mut i: usize = 0
@@ -1205,7 +507,6 @@ append_str: (dst: u64, pos: u64, s: []u8) -> (next_pos: u64) =
     next_pos = p
 end append_str
 
--- Append unsigned base-10 representation of `val` at `dst + pos`, returning the new offset.
 append_dec: (dst: u64, pos: u64, val: u64) -> (next_pos: u64) =
     if val == 0 then
         sel4.write_u8(dst + pos, ascii_zero)
@@ -1230,12 +531,9 @@ append_dec: (dst: u64, pos: u64, val: u64) -> (next_pos: u64) =
 end append_dec
 
 -- ============================================================================
--- Entry Point (`_sel4_start` -> `root_main` -> `procmgr` loop)
+-- Entry Point (`_sel4_start` -> `root_main` -> `procmgr`)
 -- ============================================================================
 
---- Naked seL4 root-task entry point (`_sel4_start`).
---- Preserves `x0` (`seL4_BootInfo*`), sets `sp = _stack_top`, zeroes `.bss`,
---- and branches to `landin_root_main`.
 link(symbol: "_sel4_start")
 public extern(naked) start_entry: () -> none =
     assembler.block("""
@@ -1256,19 +554,15 @@ public extern(naked) start_entry: () -> none =
         mov x0, x19
         bl landin_root_main
     3:
-        wfi
         b 3b
     """)
 end start_entry
 
---- Root task main entry (`landin_root_main`).
---- Bootstraps drivers, services, and userland apps from `initrd.tar`, then
---- serves `procmgr` (`op_spawn` and `op_ps`) indefinitely.
 link(symbol: "landin_root_main")
 public root_main: (bi: u64) -> none =
-    sel4.debug_print("\n================================================\n")
-    sel4.debug_print("  Signet: Modular Root Task & USTAR tar procmgr\n")
-    sel4.debug_print("================================================\n")
+    sel4.debug_print("\n==================================================\n")
+    sel4.debug_print("  Signet: Minimal TCB Root & Full ELF64 Isolation\n")
+    sel4.debug_print("==================================================\n")
 
     ipc_buf := sel4.read_u64(bi + bi_off_ipc_buf)
     empty_start := sel4.read_u64(bi + bi_off_empty_start)
@@ -1280,7 +574,6 @@ public root_main: (bi: u64) -> none =
     sel4.write_u64(st + st_next_slot, empty_start)
     sel4.write_u64(st + st_end_slot, empty_end)
     sel4.write_u64(st + st_ram_untyped, ram_ut)
-    sel4.write_u64(st + st_next_vaddr, thread_vaddr_base)
     sel4.write_u64(st + st_frame_pool_cnt, 0)
     sel4.write_u64(st + st_cslot_pool_cnt, 0)
     sel4.write_u64(st + st_spawned_cnt, 0)
@@ -1289,69 +582,92 @@ public root_main: (bi: u64) -> none =
     sel4.write_u64(st + st_child_caps_len, 0)
     sel4.write_u64(st + st_dma_used_ut, 0)
 
-    -- Map 4 KiB reclamation/pool tracking page at `pool_vaddr`.
     pool_frame := alloc_object(st, sel4.obj_small_page, sel4.obj_small_page_bits)
     check_err("map_pool_page", map_page(st, sel4.cap_init_vspace, pool_frame, pool_vaddr, sel4.rights_rw))
 
-    -- 1. Start `uartd` (PL011 MMIO at 0x09000000); server holds receive-only (`rights_read`).
-    uart_ep := alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
-    if map_device_range(st, bi, pl011_paddr, 1, pl011_vaddr) then
-        uart_cnode := alloc_object(st, sel4.obj_cnode, child_cnode_bits)
-        check_err("mint_uartd_ep", sel4.cnode_mint(ipc_buf, uart_cnode, service_cap_ep, child_cnode_bits, sel4.cap_init_cnode, uart_ep, sel4.cspace_depth_root, sel4.rights_read, 0))
-        _ = spawn_thread(st, get_uartd_addr(), uart_cnode, child_cnode_bits)
-        ipc.console_write(ipc_buf, uart_ep, "[uartd] PL011 MMIO driver online.\n")
-    end if
-
-    -- 2. Start `blkd` (VirtIO-blk MMIO at 0x0A000000 + coherent DMA page); receive-only.
-    blk_ep := alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
-    if map_device_range(st, bi, virtio_paddr, 4, virtio_vaddr) then
-        dma_p := alloc_dma_page(st, bi, blk_dma_vaddr)
-        if dma_p <> 0 then
-            sel4.write_u64(blk_dma_vaddr + dma_off_paddr, dma_p)
-            blk_cnode := alloc_object(st, sel4.obj_cnode, child_cnode_bits)
-            check_err("mint_blkd_ep", sel4.cnode_mint(ipc_buf, blk_cnode, service_cap_ep, child_cnode_bits, sel4.cap_init_cnode, blk_ep, sel4.cspace_depth_root, sel4.rights_read, 0))
-            _ = spawn_thread(st, get_blkd_addr(), blk_cnode, child_cnode_bits)
-            ipc.console_write(ipc_buf, uart_ep, "[blkd] isolated virtio-blk driver online.\n")
-        end if
-    end if
-
-    -- 3. Start `vfsd` (persistent 16-slot VFS backed by `blkd`):
-    --    slot 1 = receive-only `vfs_ep`, slot 2 = client-RPC `blk_ep` (`rights_call`).
-    mut p: u64 = 0
-    while p < vfs_pages do
-        vf := alloc_object(st, sel4.obj_small_page, sel4.obj_small_page_bits)
-        check_err("map_vfs_page", map_page(st, sel4.cap_init_vspace, vf, vfs_vaddr + (p * sel4.page_size), sel4.rights_rw))
-        p = p + 1
-    end while
-    vfs_ep := alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
-    vfs_cnode := alloc_object(st, sel4.obj_cnode, child_cnode_bits)
-    check_err("mint_vfsd_ep", sel4.cnode_mint(ipc_buf, vfs_cnode, service_cap_ep, child_cnode_bits, sel4.cap_init_cnode, vfs_ep, sel4.cspace_depth_root, sel4.rights_read, 0))
-    check_err("mint_vfsd_blk", sel4.cnode_mint(ipc_buf, vfs_cnode, vfs_cap_blk, child_cnode_bits, sel4.cap_init_cnode, blk_ep, sel4.cspace_depth_root, sel4.rights_call, 0))
-    _ = spawn_thread(st, get_vfsd_addr(), vfs_cnode, child_cnode_bits)
-
-    -- 4. Locate ELF64 binaries inside embedded USTAR tar initrd.
+    -- Locate all 7 standalone ELF64 binaries inside USTAR `initrd.tar`
     tar_start := get_initrd_start()
     tar_end := get_initrd_end()
+    uartd_elf := tar.find(tar_start, tar_end, "uartd.elf")
+    blkd_elf := tar.find(tar_start, tar_end, "blkd.elf")
+    ninepd_elf := tar.find(tar_start, tar_end, "ninepd.elf")
+    vfsd_elf := tar.find(tar_start, tar_end, "vfsd.elf")
     hello_elf := tar.find(tar_start, tar_end, "hello.elf")
     edit_elf := tar.find(tar_start, tar_end, "edit.elf")
     shell_elf := tar.find(tar_start, tar_end, "shell.elf")
 
+    uart_ep := alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
+    blk_ep := alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
+    ninep_ep := alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
+    vfs_ep := alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
     procmgr_ep := alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
     elf_done_ep := alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
+
+    -- 1. Boot standalone `uartd.elf` (PL011 MMIO + IRQ 33 bound Notification + sring)
+    pl011_caps_buf := ipc_buf + 0xB00
+    if retype_device_frames(st, bi, pl011_paddr, 1, pl011_caps_buf) then
+        uart_irq := alloc_slot(st)
+        check_err("irq_get_pl011", sel4.irq_control_get(ipc_buf, pl011_irq, sel4.cap_init_cnode, uart_irq, sel4.cspace_depth_root))
+        uart_ntfn := alloc_object(st, sel4.obj_notification, sel4.obj_notification_bits)
+        uart_ntfn_badged := alloc_slot(st)
+        check_err("mint_uart_ntfn", sel4.cnode_mint(ipc_buf, sel4.cap_init_cnode, uart_ntfn_badged, sel4.cspace_depth_root, sel4.cap_init_cnode, uart_ntfn, sel4.cspace_depth_root, sel4.rights_all, pl011_irq_badge))
+        check_err("irq_set_ntfn", sel4.irq_handler_set_notification(ipc_buf, uart_irq, uart_ntfn_badged))
+
+        t_uart := load_elf_manifest(st, uartd_elf, uart_ep, uart_irq, 0, 0, 0, 0, 0, 0, 0, false, false)
+        uart_vs := sel4.read_u64(st + st_last_vspace)
+        map_device_copies_to_vspace(st, uart_vs, pl011_caps_buf, 1, pl011_vaddr)
+        check_err("bind_uart_ntfn", sel4.tcb_bind_notification(ipc_buf, t_uart, uart_ntfn))
+        check_err("resume_uartd", sel4.tcb_resume(ipc_buf, t_uart))
+        ipc.console_write(ipc_buf, uart_ep, "[uartd.elf] isolated PL011 IRQ-33 driver online.\n")
+    end if
+
+    -- 2. Retype VirtIO-MMIO frames (0x0A000000..0x0A003FFF) and delegate copies to `blkd.elf` & `9pd.elf`
+    virtio_caps_buf := ipc_buf + 0xB40
+    if retype_device_frames(st, bi, virtio_paddr, virtio_pages, virtio_caps_buf) then
+        -- 2a. Boot standalone `blkd.elf`
+        t_blk := load_elf_manifest(st, blkd_elf, blk_ep, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        blk_vs := sel4.read_u64(st + st_last_vspace)
+        map_device_copies_to_vspace(st, blk_vs, virtio_caps_buf, virtio_pages, virtio_vaddr)
+        _ = alloc_dma_for_vspace(st, bi, blk_vs)
+        check_err("resume_blkd", sel4.tcb_resume(ipc_buf, t_blk))
+        ipc.console_write(ipc_buf, uart_ep, "[blkd.elf] isolated virtio-blk driver online.\n")
+
+        -- 2b. Boot standalone `ninepd.elf` (`virtio-9p` `/host` mount)
+        t_9p := load_elf_manifest(st, ninepd_elf, ninep_ep, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        ninep_vs := sel4.read_u64(st + st_last_vspace)
+        map_device_copies_to_vspace(st, ninep_vs, virtio_caps_buf, virtio_pages, virtio_vaddr)
+        _ = alloc_dma_for_vspace(st, bi, ninep_vs)
+        check_err("resume_9pd", sel4.tcb_resume(ipc_buf, t_9p))
+        ipc.console_write(ipc_buf, uart_ep, "[9pd.elf] isolated virtio-9p driver (/host) online.\n")
+    end if
+
+    -- 3. Boot standalone `vfsd.elf` (16 KiB VFS frames mapped ONLY into `vfsd`'s VSpace)
+    t_vfs := load_elf_manifest(st, vfsd_elf, vfs_ep, 0, 0, 0, 0, blk_ep, 0, 0, 0, false, false)
+    vfs_vs := sel4.read_u64(st + st_last_vspace)
+    mut p: u64 = 0
+    while p < vfs_pages do
+        vf := alloc_object(st, sel4.obj_small_page, sel4.obj_small_page_bits)
+        zero_frame(st, vf)
+        check_err("map_vfs_drv", map_page(st, vfs_vs, vf, vfs_vaddr + (p * sel4.page_size), sel4.rights_rw))
+        p = p + 1
+    end while
+    check_err("resume_vfsd", sel4.tcb_resume(ipc_buf, t_vfs))
+    ipc.console_write(ipc_buf, uart_ep, "[vfsd.elf] isolated persistent VFS online.\n")
+
     scratch := ipc_buf + sel4.ipc_scratch_offset
     payload := ipc_buf + ipc.payload_offset
 
-    -- 5. Boot-time verification: spawn `hello.elf` from `initrd.tar` and reap its resources.
-    t_hello := spawn_elf_manifest(st, hello_elf, uart_ep, vfs_ep, 0, 0, elf_done_ep, ipc.cap_right_ro, true)
+    -- 4. Boot-time verification: spawn `hello.elf` and reap its resources
+    t_hello := load_elf_manifest(st, hello_elf, 0, 0, uart_ep, vfs_ep, 0, 0, 0, elf_done_ep, ipc.cap_right_ro, true, true)
     if t_hello <> 0 then
         sel4.syscall_raw(sel4.sys_recv, elf_done_ep, 0, 0, 0, 0, 0, scratch)
         reap_child(st, t_hello)
     end if
 
-    -- 6. Spawn standalone `shell.elf` in its own isolated VSpace & `.signet.caps` CSpace.
-    _ = spawn_elf_manifest(st, shell_elf, uart_ep, vfs_ep, procmgr_ep, blk_ep, 0, ipc.cap_right_rw, false)
+    -- 5. Spawn standalone `shell.elf`
+    _ = load_elf_manifest(st, shell_elf, 0, 0, uart_ep, vfs_ep, procmgr_ep, blk_ep, ninep_ep, 0, ipc.cap_right_rw, false, true)
 
-    -- 7. Root task serves `procmgr` (`op_spawn` with reap + `op_ps` live telemetry).
+    -- 6. Minimal `procmgr` loop: `op_spawn` (with fault_ep + reap) & `op_ps`
     reply_slot := alloc_slot(st)
     while true do
         sel4.syscall_raw(sel4.sys_recv, procmgr_ep, 0, 0, 0, 0, 0, scratch)
@@ -1367,10 +683,10 @@ public root_main: (bi: u64) -> none =
         if op == ipc.op_spawn then
             mut child_tcb: u64 = 0
             if app_id == ipc.app_id_hello then
-                child_tcb = spawn_elf_manifest(st, hello_elf, uart_ep, vfs_ep, 0, 0, elf_done_ep, vfs_policy, true)
+                child_tcb = load_elf_manifest(st, hello_elf, 0, 0, uart_ep, vfs_ep, 0, 0, 0, elf_done_ep, vfs_policy, true, true)
             end if
             if app_id == ipc.app_id_edit then
-                child_tcb = spawn_elf_manifest(st, edit_elf, uart_ep, vfs_ep, 0, 0, elf_done_ep, vfs_policy, true)
+                child_tcb = load_elf_manifest(st, edit_elf, 0, 0, uart_ep, vfs_ep, 0, 0, 0, elf_done_ep, vfs_policy, true, true)
             end if
             if child_tcb <> 0 then
                 sel4.syscall_raw(sel4.sys_recv, elf_done_ep, 0, 0, 0, 0, 0, scratch)
@@ -1387,7 +703,7 @@ public root_main: (bi: u64) -> none =
 
         if op == ipc.op_ps then
             mut pos: u64 = 0
-            pos = append_str(payload, pos, "Signet procmgr live status:\n  ELF spawns:       ")
+            pos = append_str(payload, pos, "Signet procmgr live status (full TCB isolation):\n  ELF spawns:       ")
             pos = append_dec(payload, pos, sel4.read_u64(st + st_spawned_cnt))
             pos = append_str(payload, pos, "\n  Reclaimed frames: ")
             pos = append_dec(payload, pos, sel4.read_u64(st + st_reclaimed_total))
@@ -1406,7 +722,6 @@ public root_main: (bi: u64) -> none =
     end while
 end root_main
 
---- Unused freestanding Landin entry stub required by the compiler's executable target.
 public main: () -> (code: i32) =
     code = 0
 end main

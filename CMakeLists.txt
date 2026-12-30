@@ -61,22 +61,30 @@ function(add_signet_app NAME SRC_DIR)
     )
 endfunction()
 
-add_signet_app(hello "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
-add_signet_app(edit  "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
-add_signet_app(shell "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
+add_signet_app(uartd  "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/uartd")
+add_signet_app(blkd   "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/blkd")
+add_signet_app(ninepd "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/ninepd")
+add_signet_app(vfsd   "${CMAKE_CURRENT_SOURCE_DIR}/src/services/vfsd")
+add_signet_app(hello  "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
+add_signet_app(edit   "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
+add_signet_app(shell  "${CMAKE_CURRENT_SOURCE_DIR}/src/apps")
 
-# Pack standalone Signet ELFs into a standard USTAR tar initrd
+# Pack all standalone Signet driver, service, and userland ELFs into a USTAR tar initrd
 set(INITRD_TAR "${CMAKE_CURRENT_BINARY_DIR}/initrd.tar")
 set(INITRD_OBJ "${CMAKE_CURRENT_BINARY_DIR}/initrd_tar.o")
 add_custom_command(
     OUTPUT "${INITRD_TAR}"
-    COMMAND tar --format=ustar -cf "${INITRD_TAR}" hello.elf edit.elf shell.elf
+    COMMAND tar --format=ustar -cf "${INITRD_TAR}" uartd.elf blkd.elf ninepd.elf vfsd.elf hello.elf edit.elf shell.elf
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
     DEPENDS
+        "${CMAKE_CURRENT_BINARY_DIR}/uartd.elf"
+        "${CMAKE_CURRENT_BINARY_DIR}/blkd.elf"
+        "${CMAKE_CURRENT_BINARY_DIR}/ninepd.elf"
+        "${CMAKE_CURRENT_BINARY_DIR}/vfsd.elf"
         "${CMAKE_CURRENT_BINARY_DIR}/hello.elf"
         "${CMAKE_CURRENT_BINARY_DIR}/edit.elf"
         "${CMAKE_CURRENT_BINARY_DIR}/shell.elf"
-    COMMENT "Packing USTAR tar initrd (hello.elf, edit.elf, shell.elf)"
+    COMMENT "Packing USTAR tar initrd (uartd, blkd, ninepd, vfsd, hello, edit, shell)"
 )
 add_custom_command(
     OUTPUT "${INITRD_OBJ}"
