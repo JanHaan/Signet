@@ -1,0 +1,77 @@
+-- Standalone Landin-OS Userland Binary (hello.elf)
+-- Runs in its own isolated seL4 VSpace and attenuated CSpace:
+--   slot 1 = uart_ep (console OP_WRITE)
+--   slot 2 = done_ep (completion notification)
+
+sys_call: i64 = -1
+sys_send: i64 = -3
+op_write: u64 = 4
+
+write_u8: (ptr_addr: u64, val: u8) -> none =
+    assembler.block(
+        "strb {v}, [{p}]",
+        in p: u64 at general = ptr_addr,
+        in v: u32 at general = u32(val)
+    )
+end write_u8
+
+msg_info_new: (label: u64, caps_unwrapped: u64, extra_caps: u64, length: u64) -> (tag: u64) =
+    tag = ((label & 0xFFFFFFFFFFFFF) << 12) | ((caps_unwrapped & 0x7) << 9) | ((extra_caps & 0x3) << 7) | (length & 0x7F)
+end msg_info_new
+
+sel4_call_simple: (dest: u64, tag: u64, mr0: u64, mr1: u64, mr2: u64) -> none =
+    assembler.block(
+        "svc #0",
+        in a0: u64 at x0 = dest,
+        in a1: u64 at x1 = tag,
+        in a2: u64 at x2 = mr0,
+        in a3: u64 at x3 = mr1,
+        in a4: u64 at x4 = mr2,
+        in sc: i64 at x7 = sys_call
+    )
+end sel4_call_simple
+
+sel4_send_simple: (dest: u64, tag: u64, mr0: u64) -> none =
+    assembler.block(
+        "svc #0",
+        in a0: u64 at x0 = dest,
+        in a1: u64 at x1 = tag,
+        in a2: u64 at x2 = mr0,
+        in sc: i64 at x7 = sys_send
+    )
+end sel4_send_simple
+
+console_write: (ipc_buf: u64, s: []u8) -> none =
+    payload_base := ipc_buf + 40
+    n := u64(lenof s)
+    mut i: u64 = 0
+    while i < n do
+        write_u8(payload_base + i, s[usize(i)])
+        i = i + 1
+    end while
+    tag := msg_info_new(0, 0, 0, 4 + ((n + 7) / 8))
+    sel4_call_simple(1, tag, op_write, 0, n)
+end console_write
+
+link(symbol: "_start")
+public extern(naked) user_start: () -> none =
+    assembler.block("""
+        bl app_main
+    1:
+        wfi
+        b 1b
+    """)
+end user_start
+
+link(symbol: "app_main")
+public app_main: (ipc_buf: u64) -> none =
+    console_write(ipc_buf, "[hello.elf] Hello from Signet! Loaded via .signet.caps manifest into isolated VSpace & CSpace.\n")
+    done_tag := msg_info_new(0, 0, 0, 1)
+    sel4_send_simple(2, done_tag, 1)
+    while true do
+    end while
+end app_main
+
+public main: () -> (code: i32) =
+    code = 0
+end main

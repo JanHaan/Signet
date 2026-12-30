@@ -1,5 +1,5 @@
--- Landin-OS Phase 1: Pure-Landin seL4 syscall bindings, CSlot/untyped allocators,
--- VSpace mapping, dynamic attenuated-CSpace process spawner, and ping-pong IPC.
+-- Signet OS: Pure-Landin seL4 root task, allocators, .signet.caps ELF64 loader,
+-- isolated PL011 uartd, capability VFS (vfsd), procmgr, and interactive shell.
 
 -- ============================================================================
 -- seL4 aarch64 ABI Constants
@@ -17,18 +17,23 @@ inv_tcb_configure: u64 = 5
 inv_tcb_set_priority: u64 = 6
 inv_tcb_resume: u64 = 12
 inv_cnode_mint: u64 = 21
+inv_cnode_save_caller: u64 = 25
 inv_arm_page_table_map: u64 = 38
 inv_arm_page_map: u64 = 40
+inv_arm_page_unmap: u64 = 41
+inv_arm_asid_pool_assign: u64 = 48
 
 obj_tcb: u64 = 1
 obj_endpoint: u64 = 2
 obj_cnode: u64 = 4
+obj_vspace: u64 = 6
 obj_small_page: u64 = 7
 obj_page_table: u64 = 9
 
 cap_init_tcb: u64 = 1
 cap_init_cnode: u64 = 2
 cap_init_vspace: u64 = 3
+cap_init_asid_pool: u64 = 6
 
 rights_all: u64 = 15
 rights_rw: u64 = 3
@@ -48,6 +53,16 @@ op_stat: u64 = 5
 op_list: u64 = 6
 op_create: u64 = 7
 op_close: u64 = 8
+op_spawn: u64 = 16
+
+pt_load: u64 = 1
+pt_signet_caps: u64 = 0x6553474E
+signet_caps_magic: u64 = 0x434E4753
+
+cap_id_console: u64 = 1
+cap_id_vfs: u64 = 2
+cap_id_done: u64 = 3
+cap_id_procmgr: u64 = 4
 
 status_ok: u64 = 0
 status_invalid_op: u64 = 1
@@ -95,6 +110,24 @@ read_u8: (ptr_addr: u64) -> (val: u8) =
     )
     val = u8(raw & 0xFF)
 end read_u8
+
+read_u16: (ptr_addr: u64) -> (val: u64) =
+    raw := assembler.block(
+        "ldrh {res}, [{p}]",
+        out res: u32 at general,
+        in p: u64 at general = ptr_addr
+    )
+    val = u64(raw & 0xFFFF)
+end read_u16
+
+read_u32: (ptr_addr: u64) -> (val: u64) =
+    raw := assembler.block(
+        "ldr {res}, [{p}]",
+        out res: u32 at general,
+        in p: u64 at general = ptr_addr
+    )
+    val = u64(raw)
+end read_u32
 
 write_u8: (ptr_addr: u64, val: u8) -> none =
     assembler.block(
@@ -231,6 +264,11 @@ sel4_cnode_mint: (ipc_buf: u64, dest_cnode: u64, dest_index: u64, dest_depth: u6
     err = sel4_invoke(ipc_buf, dest_cnode, tag, dest_index, dest_depth, src_index, src_depth)
 end sel4_cnode_mint
 
+sel4_cnode_save_caller: (ipc_buf: u64, dest_cnode: u64, index: u64, depth: u64) -> (err: u64) =
+    tag := msg_info_new(inv_cnode_save_caller, 0, 0, 2)
+    err = sel4_invoke(ipc_buf, dest_cnode, tag, index, depth, 0, 0)
+end sel4_cnode_save_caller
+
 sel4_arm_page_table_map: (ipc_buf: u64, pt: u64, vspace: u64, vaddr: u64) -> (err: u64) =
     ipc_set_cap(ipc_buf, 0, vspace)
     tag := msg_info_new(inv_arm_page_table_map, 0, 1, 2)
@@ -242,6 +280,17 @@ sel4_arm_page_map: (ipc_buf: u64, frame: u64, vspace: u64, vaddr: u64, rights: u
     tag := msg_info_new(inv_arm_page_map, 0, 1, 3)
     err = sel4_invoke(ipc_buf, frame, tag, vaddr, rights, attr, 0)
 end sel4_arm_page_map
+
+sel4_arm_page_unmap: (ipc_buf: u64, frame: u64) -> (err: u64) =
+    tag := msg_info_new(inv_arm_page_unmap, 0, 0, 0)
+    err = sel4_invoke(ipc_buf, frame, tag, 0, 0, 0, 0)
+end sel4_arm_page_unmap
+
+sel4_arm_asid_pool_assign: (ipc_buf: u64, asid_pool: u64, vspace: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, vspace)
+    tag := msg_info_new(inv_arm_asid_pool_assign, 0, 1, 0)
+    err = sel4_invoke(ipc_buf, asid_pool, tag, 0, 0, 0, 0)
+end sel4_arm_asid_pool_assign
 
 sel4_tcb_configure: (ipc_buf: u64, tcb: u64, fault_ep: u64, cspace_root: u64, cspace_data: u64, vspace_root: u64, buffer_vaddr: u64, buffer_frame: u64) -> (err: u64) =
     ipc_set_cap(ipc_buf, 0, cspace_root)
@@ -485,9 +534,9 @@ end vfs_seed_file
 link(symbol: "vfsd_entry")
 public vfsd_entry: (ipc_buf: u64) -> none =
     -- Seed initial files + synthetic proc/caps
-    vfs_seed_file(0, "README.txt", "Welcome to Landin-OS! Capability-native aarch64 OS atop raw seL4.\n")
+    vfs_seed_file(0, "README.txt", "Welcome to Signet OS! Capability-native aarch64 OS written in Landin atop raw seL4.\n")
     vfs_seed_file(1, "hello.ldn", "public main: () -> (code: i32) = code = 0 end main\n")
-    vfs_seed_file(2, "proc/caps", "Process   CSpace (attenuated)\n  uartd   slot 1 = uart_ep (PL011 MMIO 0x09000000)\n  vfsd    slot 1 = vfs_ep  (16 KiB tmpfs + /proc)\n  shell   slot 1 = uart_ep, slot 2 = vfs(RW), slot 3 = vfs(RO)\n")
+    vfs_seed_file(2, "proc/caps", "Process   CSpace (attenuated)\n  uartd   slot 1 = uart_ep (PL011 MMIO 0x09000000)\n  vfsd    slot 1 = vfs_ep  (16 KiB tmpfs + /proc)\n  shell   slot 1 = uart_ep, slot 2 = vfs(RW), slot 3 = vfs(RO), slot 4 = procmgr\n  hello   built from .signet.caps ELF manifest (slot 1 = CONSOLE, slot 2 = DONE)\n")
 
     scratch := ipc_buf + 0x800
     payload_base := ipc_buf + 40
@@ -704,8 +753,8 @@ end shell_write_cmd
 link(symbol: "shell_entry")
 public shell_entry: (ipc_buf: u64) -> none =
     console_write(ipc_buf, 1, "\n========================================\n")
-    console_write(ipc_buf, 1, "  Landin-OS Shell (uartd + vfsd + /proc)\n")
-    console_write(ipc_buf, 1, "  Commands: help, ls, cat, write, ro-write, caps\n")
+    console_write(ipc_buf, 1, "  Signet OS Shell (uartd + vfsd + procmgr)\n")
+    console_write(ipc_buf, 1, "  Commands: help, ls, cat, write, ro-write, caps, run hello\n")
     console_write(ipc_buf, 1, "========================================\n")
 
     line_buf := ipc_buf + 0xC00
@@ -713,7 +762,7 @@ public shell_entry: (ipc_buf: u64) -> none =
     payload_base := ipc_buf + 40
 
     while true do
-        console_write(ipc_buf, 1, "landin> ")
+        console_write(ipc_buf, 1, "signet> ")
         mut line_len: u64 = 0
         mut done := false
         while not done do
@@ -742,6 +791,7 @@ public shell_entry: (ipc_buf: u64) -> none =
                 console_write(ipc_buf, 1, "  write <f> <txt>    write via RW cap (slot 2)\n")
                 console_write(ipc_buf, 1, "  ro-write <f> <t>   attempt write via RO cap (slot 3)\n")
                 console_write(ipc_buf, 1, "  caps               inspect /proc/caps\n")
+                console_write(ipc_buf, 1, "  run hello          spawn hello.elf via .signet.caps manifest\n")
             else
                 if buf_starts_with(line_buf, line_len, "ls") then
                     tag := msg_info_new(0, 0, 0, 2)
@@ -774,7 +824,16 @@ public shell_entry: (ipc_buf: u64) -> none =
                                 if buf_starts_with(line_buf, line_len, "ro-write ") then
                                     shell_write_cmd(ipc_buf, 3, line_buf + 9, line_len - 9)
                                 else
-                                    console_write(ipc_buf, 1, "unknown command (try 'help')\n")
+                                    if buf_starts_with(line_buf, line_len, "run hello") then
+                                        tag := msg_info_new(0, 0, 0, 2)
+                                        sel4_syscall_raw(sys_call, 4, tag, op_spawn, 1, 0, 0, scratch)
+                                        st_code := read_u64(scratch + 16)
+                                        if st_code <> status_ok then
+                                            console_write(ipc_buf, 1, "spawn failed\n")
+                                        end if
+                                    else
+                                        console_write(ipc_buf, 1, "unknown command (try 'help')\n")
+                                    end if
                                 end if
                             end if
                         end if
@@ -791,6 +850,147 @@ get_shell_addr: () -> (fn_addr: u64) =
         out r: u64 at general
     )
 end get_shell_addr
+
+-- ============================================================================
+-- Phase 2d: Per-Process VSpace & Pure-Landin ELF64 Loader
+-- ============================================================================
+
+get_hello_elf_start: () -> (fn_addr: u64) =
+    fn_addr = assembler.block(
+        "adrp {r}, _binary_hello_elf_start\nadd {r}, {r}, :lo12:_binary_hello_elf_start",
+        out r: u64 at general
+    )
+end get_hello_elf_start
+
+-- Spawn an ELF64 binary into a fresh VSpace, constructing its attenuated CSpace
+-- directly from its embedded .signet.caps (PT_SIGNET_CAPS) manifest!
+spawn_elf_manifest: (st: u64, elf_base: u64, uart_ep: u64, vfs_ep: u64, done_ep: u64, allowed_vfs_rights: u64) -> (tcb_cap: u64) =
+    ipc_buf := read_u64(st + 0)
+    tcb_cap = 0
+
+    -- Verify ELF64 magic: 0x7F 'E' 'L' 'F'
+    if read_u32(elf_base) <> 0x464C457F then
+        debug_print("[ERR] spawn_elf: invalid ELF magic\n")
+        return
+    end if
+
+    e_entry := read_u64(elf_base + 24)
+    e_phoff := read_u64(elf_base + 32)
+    e_phentsize := read_u16(elf_base + 54)
+    e_phnum := read_u16(elf_base + 56)
+
+    -- Allocate fresh 16-slot attenuated CNode for child
+    cnode_bits: u64 = 4
+    cnode_cap := alloc_object(st, obj_cnode, cnode_bits)
+
+    -- Create fresh VSpace + assign ASID
+    new_vspace := alloc_object(st, obj_vspace, 12)
+    asid_err := sel4_arm_asid_pool_assign(ipc_buf, cap_init_asid_pool, new_vspace)
+    if asid_err <> sel4_no_error then
+        debug_print("[ERR] spawn_elf: ASIDPool_Assign failed: ")
+        debug_print_dec(asid_err)
+        debug_print("\n")
+        return
+    end if
+
+    -- Walk program headers: load PT_LOAD segments AND parse PT_SIGNET_CAPS manifest
+    scratch_vaddr: u64 = 0x50000000
+    mut found_manifest := false
+    mut ph_i: u64 = 0
+    while ph_i < e_phnum do
+        ph := elf_base + e_phoff + (ph_i * e_phentsize)
+        p_type := read_u32(ph + 0)
+        p_offset := read_u64(ph + 8)
+        p_vaddr := read_u64(ph + 16)
+        p_filesz := read_u64(ph + 32)
+        p_memsz := read_u64(ph + 40)
+
+        if p_type == pt_signet_caps then
+            hdr := elf_base + p_offset
+            magic := read_u32(hdr + 0)
+            ver := read_u32(hdr + 4)
+            cnt := read_u32(hdr + 8)
+            if magic == signet_caps_magic and ver == 1 then
+                found_manifest = true
+                console_write(ipc_buf, uart_ep, "[signet] parsed .signet.caps manifest -> minting attenuated CSpace\n")
+                mut ci: u64 = 0
+                while ci < cnt and ci < 15 do
+                    ent := hdr + 16 + (ci * 16)
+                    cslot := read_u32(ent + 0)
+                    cap_id := read_u32(ent + 4)
+                    req_rights := read_u32(ent + 8)
+                    if cslot > 0 and cslot < 16 then
+                        if cap_id == cap_id_console and uart_ep <> 0 then
+                            _ = sel4_cnode_mint(ipc_buf, cnode_cap, cslot, cnode_bits, cap_init_cnode, uart_ep, 64, rights_all, 0)
+                        end if
+                        if cap_id == cap_id_vfs and vfs_ep <> 0 then
+                            eff_rights := req_rights & allowed_vfs_rights
+                            if eff_rights <> 0 then
+                                _ = sel4_cnode_mint(ipc_buf, cnode_cap, cslot, cnode_bits, cap_init_cnode, vfs_ep, 64, rights_all, eff_rights)
+                            end if
+                        end if
+                        if cap_id == cap_id_done and done_ep <> 0 then
+                            _ = sel4_cnode_mint(ipc_buf, cnode_cap, cslot, cnode_bits, cap_init_cnode, done_ep, 64, rights_all, 0)
+                        end if
+                    end if
+                    ci = ci + 1
+                end while
+            end if
+        end if
+
+        if p_type == pt_load then
+            seg_start := p_vaddr & 0xFFFFFFFFFFFFF000
+            seg_end := p_vaddr + p_memsz
+            mut vpage := seg_start
+            while vpage < seg_end do
+                frame := alloc_object(st, obj_small_page, 12)
+                _ = map_page(st, cap_init_vspace, frame, scratch_vaddr, rights_rw)
+                mut z: u64 = 0
+                while z < 4096 do
+                    write_u64(scratch_vaddr + z, 0)
+                    z = z + 8
+                end while
+
+                page_end := vpage + 4096
+                copy_start := if vpage > p_vaddr then vpage else p_vaddr end if
+                file_end := p_vaddr + p_filesz
+                copy_end := if page_end < file_end then page_end else file_end end if
+                if copy_start < copy_end then
+                    mut cur := copy_start
+                    while cur < copy_end do
+                        b := read_u8(elf_base + p_offset + (cur - p_vaddr))
+                        write_u8(scratch_vaddr + (cur - vpage), b)
+                        cur = cur + 1
+                    end while
+                end if
+
+                _ = sel4_arm_page_unmap(ipc_buf, frame)
+                _ = map_page(st, new_vspace, frame, vpage, rights_all)
+                vpage = vpage + 4096
+            end while
+        end if
+        ph_i = ph_i + 1
+    end while
+
+    if not found_manifest then
+        console_write(ipc_buf, uart_ep, "[signet] WARN: ELF has no .signet.caps; spawning with empty CSpace\n")
+    end if
+
+    -- Map child's private IPC buffer (0x10000000) and stack (0x10002000) in new_vspace
+    child_ipc_frame := alloc_object(st, obj_small_page, 12)
+    child_stack_frame := alloc_object(st, obj_small_page, 12)
+    child_ipc_vaddr: u64 = 0x10000000
+    child_stack_vaddr: u64 = 0x10002000
+    _ = map_page(st, new_vspace, child_ipc_frame, child_ipc_vaddr, rights_rw)
+    _ = map_page(st, new_vspace, child_stack_frame, child_stack_vaddr, rights_rw)
+
+    -- Create and configure TCB in new_vspace + manifest-derived attenuated CSpace
+    tcb_cap = alloc_object(st, obj_tcb, 11)
+    cspace_data := 64 - cnode_bits
+    _ = sel4_tcb_configure(ipc_buf, tcb_cap, 0, cnode_cap, cspace_data, new_vspace, child_ipc_vaddr, child_ipc_frame)
+    _ = sel4_tcb_set_priority(ipc_buf, tcb_cap, cap_init_tcb, 255)
+    _ = sel4_tcb_write_registers(ipc_buf, tcb_cap, 1, e_entry, child_stack_vaddr + 0xFF0, child_ipc_vaddr)
+end spawn_elf_manifest
 
 -- Find and retype a 4 KiB device MMIO frame at target_paddr from BootInfo
 alloc_device_frame: (st: u64, bi: u64, target_paddr: u64) -> (frame_cap: u64) =
@@ -1013,7 +1213,7 @@ end start_entry
 link(symbol: "landin_root_main")
 public root_main: (bi: u64) -> none =
     debug_print("\n================================================\n")
-    debug_print("  Landin-OS Phase 1: Capability-Native Root Task\n")
+    debug_print("  Signet OS: Capability-Native Root Task (seL4)\n")
     debug_print("================================================\n")
 
     ipc_buf := read_u64(bi + 0x20)
@@ -1107,7 +1307,7 @@ public root_main: (bi: u64) -> none =
             -- Talk to uartd using our 8-op Capability Protocol (OP_WRITE)!
             console_write(ipc_buf, uart_ep, "[uartd] PL011 MMIO driver online.\n")
 
-            -- 8. Phase 2b: Map 16 KiB VFS backing store and spawn isolated vfsd
+            -- 8. Map 16 KiB VFS backing store and spawn isolated vfsd
             mut p: u64 = 0
             while p < 4 do
                 vf := alloc_object(st, obj_small_page, 12)
@@ -1119,13 +1319,36 @@ public root_main: (bi: u64) -> none =
             _ = sel4_cnode_mint(ipc_buf, vfs_cnode, 1, 4, cap_init_cnode, vfs_ep, 64, rights_all, 0)
             _ = spawn_child(st, get_vfsd_addr(), vfs_cnode, 4)
 
-            -- 9. Phase 2c: Spawn interactive Landin Shell with attenuated CSpace:
-            --    slot 1 = uart_ep, slot 2 = vfs_ep (badge 3 = RW), slot 3 = vfs_ep (badge 1 = RO)
+            -- 9. Boot-time test: spawn standalone hello.elf using its .signet.caps manifest!
+            elf_done_ep := alloc_object(st, obj_endpoint, 4)
+            _ = spawn_elf_manifest(st, get_hello_elf_start(), uart_ep, vfs_ep, elf_done_ep, 1)
+            sel4_syscall_raw(sys_recv, elf_done_ep, 0, 0, 0, 0, 0, scratch)
+
+            -- 10. Create procmgr_ep and spawn interactive Signet Shell:
+            --     slot 1 = uart_ep, slot 2 = vfs(RW), slot 3 = vfs(RO), slot 4 = procmgr_ep
+            procmgr_ep := alloc_object(st, obj_endpoint, 4)
             shell_cnode := alloc_object(st, obj_cnode, 4)
             _ = sel4_cnode_mint(ipc_buf, shell_cnode, 1, 4, cap_init_cnode, uart_ep, 64, rights_all, 0)
             _ = sel4_cnode_mint(ipc_buf, shell_cnode, 2, 4, cap_init_cnode, vfs_ep, 64, rights_all, 3)
             _ = sel4_cnode_mint(ipc_buf, shell_cnode, 3, 4, cap_init_cnode, vfs_ep, 64, rights_all, 1)
+            _ = sel4_cnode_mint(ipc_buf, shell_cnode, 4, 4, cap_init_cnode, procmgr_ep, 64, rights_all, 0)
             _ = spawn_child(st, get_shell_addr(), shell_cnode, 4)
+
+            -- 11. Root task becomes procmgr: serve OP_SPAWN from shell!
+            reply_slot := alloc_slot(st)
+            while true do
+                sel4_syscall_raw(sys_recv, procmgr_ep, 0, 0, 0, 0, 0, scratch)
+                op := read_u64(scratch + 16)
+                _ = sel4_cnode_save_caller(ipc_buf, cap_init_cnode, reply_slot, 64)
+                mut rep_st: u64 = status_invalid_op
+                if op == op_spawn then
+                    _ = spawn_elf_manifest(st, get_hello_elf_start(), uart_ep, vfs_ep, elf_done_ep, 1)
+                    sel4_syscall_raw(sys_recv, elf_done_ep, 0, 0, 0, 0, 0, scratch)
+                    rep_st = status_ok
+                end if
+                rep_tag := msg_info_new(0, 0, 0, 1)
+                sel4_syscall_raw(sys_send, reply_slot, rep_tag, rep_st, 0, 0, 0, scratch)
+            end while
         end if
     end if
 

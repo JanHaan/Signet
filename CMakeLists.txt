@@ -22,6 +22,48 @@ add_subdirectory("${KERNEL_PATH}/libsel4" libsel4)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/util_libs/libcpio" libcpio)
 add_subdirectory("${ELF_LOADER_PATH}" elfloader-tool)
 
+set(HELLO_ASM "${CMAKE_CURRENT_BINARY_DIR}/hello.s")
+set(HELLO_CAPS_ASM "${CMAKE_CURRENT_BINARY_DIR}/hello_caps.s")
+set(HELLO_CAPS_O "${CMAKE_CURRENT_BINARY_DIR}/hello_caps.o")
+set(HELLO_ELF "${CMAKE_CURRENT_BINARY_DIR}/hello.elf")
+set(HELLO_OBJ "${CMAKE_CURRENT_BINARY_DIR}/hello_elf.o")
+add_custom_command(
+    OUTPUT "${HELLO_ASM}"
+    COMMAND refine compile --target=linux-arm64 --emit=asm
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/hello.ldn" -o "${HELLO_ASM}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/hello.ldn"
+    COMMENT "Compiling Signet userland app hello.ldn to arm64 assembly"
+)
+add_custom_command(
+    OUTPUT "${HELLO_CAPS_ASM}"
+    COMMAND refine compile --target=linux-arm64 --emit=asm
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/hello_caps.ldn" -o "${HELLO_CAPS_ASM}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/hello_caps.ldn"
+    COMMENT "Compiling Signet capability manifest hello_caps.ldn"
+)
+add_custom_command(
+    OUTPUT "${HELLO_CAPS_O}"
+    COMMAND gcc -c "${HELLO_CAPS_ASM}" -o "${HELLO_CAPS_O}"
+    DEPENDS "${HELLO_CAPS_ASM}"
+    COMMENT "Assembling hello_caps.o"
+)
+add_custom_command(
+    OUTPUT "${HELLO_ELF}"
+    COMMAND gcc -nostdlib -nostartfiles -static -Wl,-e,_start -Wl,--allow-multiple-definition
+            -T "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/user.ld"
+            "${HELLO_ASM}" "${HELLO_CAPS_O}" -o "${HELLO_ELF}"
+    DEPENDS "${HELLO_ASM}" "${HELLO_CAPS_O}" "${CMAKE_CURRENT_SOURCE_DIR}/src/apps/user.ld"
+    COMMENT "Linking standalone Signet binary hello.elf with .signet.caps"
+)
+add_custom_command(
+    OUTPUT "${HELLO_OBJ}"
+    COMMAND objcopy -I binary -O elf64-littleaarch64 -B aarch64
+            hello.elf "${HELLO_OBJ}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    DEPENDS "${HELLO_ELF}"
+    COMMENT "Embedding hello.elf into root task initrd object"
+)
+
 set(ROOT_ASM "${CMAKE_CURRENT_BINARY_DIR}/root.s")
 add_custom_command(
     OUTPUT "${ROOT_ASM}"
@@ -33,6 +75,7 @@ add_custom_command(
 
 add_executable(landin_root
     "${ROOT_ASM}"
+    "${HELLO_OBJ}"
 )
 set_target_properties(landin_root PROPERTIES
     LINKER_LANGUAGE C
