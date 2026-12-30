@@ -85,16 +85,16 @@ sequenceDiagram
     Shell->>Proc: OP_SPAWN(app_id=edit, policy=VFS:RO)
     Proc->>Proc: Lookup "edit.elf" in USTAR tar initrd
     Proc->>Proc: Allocate all objects from 256 KiB per-process untyped slab
-    Proc->>Proc: Enforce W^X + ARMPageUnify_Instruction; intersect VFS(RW & RO) = RO (badge=1)
-    Proc->>Proc: Record job in live proc table; resume TCB
+    Proc->>Proc: Enforce W^X + ARMPageUnify_Instruction, intersect VFS(RW & RO) = RO (badge=1)
+    Proc->>Proc: Record job in live proc table and resume TCB
     Proc-->>Shell: reply(OK, job_id) [non-blocking]
-    Shell->>Proc: OP_WAIT(job_id) [or continue immediately if background `&`]
+    Shell->>Proc: OP_WAIT(job_id) [or continue immediately if background &]
     App->>VFS: OP_READ("README.txt") [kernel stamps badge=1]
     VFS-->>App: OK + FNV-1a verified bytes
     App->>VFS: OP_WRITE("README.txt", ...) [kernel stamps badge=1]
     VFS-->>App: ERR_PERM_DENIED
     App->>Proc: DONE notification (badge = 0x1000 | job_id)
-    Proc->>Proc: reap_proc(job_id): CNodeRevoke(slab) -> 100% RAM reclaimed + recycle CSlots
+    Proc->>Proc: reap_proc(job_id): CNodeRevoke(slab) reclaims 100% RAM + recycles CSlots
     Proc-->>Shell: OP_WAIT reply(OK)
 ```
 
