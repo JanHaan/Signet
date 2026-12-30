@@ -49,6 +49,18 @@ public op_getxattr: u64 = 10
 --- Create an O(1) `gefs` CoW snapshot (`SNAP`).
 public op_snap: u64 = 11
 
+--- List all `gefs` `Ksnap` snapshots (`SNAP_LS`).
+public op_snap_ls: u64 = 12
+
+--- Read a file from a named `gefs` snapshot (`SNAP_READ`: `mr1`=snap_len, `mr2`=file_len).
+public op_snap_read: u64 = 13
+
+--- Roll back the active `gefs` tree to a named snapshot (`SNAP_ROLLBACK`: `mr1`=snap_len).
+public op_snap_rollback: u64 = 14
+
+--- Run `gefs` mark-and-sweep dead-block GC (`GC`) and rebuild the free-block bitmap.
+public op_gc: u64 = 15
+
 -- ============================================================================
 -- procmgr Extension Opcodes & Built-In App IDs
 -- ============================================================================

@@ -27,6 +27,11 @@ stage_vaddr: u64 = 0x40001000
 sb_a_vaddr: u64 = 0x40001400
 sb_b_vaddr: u64 = 0x40001600
 data_vaddr: u64 = 0x40002000 -- 1024-byte file data staging (2 x 512 B blocks)
+snap_tree_vaddr: u64 = 0x40003000 -- 4 KiB snapshot tree staging (snap-cat, rollback, GC)
+gc_bitmap_vaddr: u64 = 0x40004000 -- 256-byte live-block bitmap (2048 sectors)
+gc_state_vaddr: u64 = 0x40004100 -- +0: cursor, +8: live_blks, +16: last_reclaimed, +24: total_gc_runs
+
+gc_max_sectors: u64 = 2000
 
 blk_size: u64 = 512
 gefs_magic: u64 = 0x4745465353474E31 -- "GEFSSGN1"
@@ -118,7 +123,157 @@ sb_is_valid: (sb_addr: u64) -> (valid: bool) =
     valid = fnv1a_64(sb_addr, 40) == expected
 end sb_is_valid
 
--- Atomically commit the current CoW tree to fresh sectors (`next_alloc_blk`)
+-- ============================================================================
+-- Mark-and-Sweep Live-Block Bitmap & Crash-Safe CoW Allocator
+-- ============================================================================
+
+bmp_clear: () -> none =
+    mut i: u64 = 0
+    while i < 256 do
+        sel4.write_u64(gc_bitmap_vaddr + i, 0)
+        i = i + 8
+    end while
+end bmp_clear
+
+bmp_set: (sec: u64) -> none =
+    if sec >= 2048 then
+        return
+    end if
+    word_addr := gc_bitmap_vaddr + ((sec / 64) * 8)
+    bit: u64 = u64(1) << (sec & 63)
+    sel4.write_u64(word_addr, sel4.read_u64(word_addr) | bit)
+end bmp_set
+
+bmp_get: (sec: u64) -> (used: bool) =
+    if sec >= 2048 then
+        used = true
+        return
+    end if
+    word_addr := gc_bitmap_vaddr + ((sec / 64) * 8)
+    bit: u64 = u64(1) << (sec & 63)
+    used = (sel4.read_u64(word_addr) & bit) <> 0
+end bmp_get
+
+bmp_mark_range: (start_sec: u64, count: u64) -> none =
+    mut i: u64 = 0
+    while i < count do
+        bmp_set(start_sec + i)
+        i = i + 1
+    end while
+end bmp_mark_range
+
+-- Allocate `count` contiguous free sectors from the live-block bitmap.
+-- Never overwrites any block reachable from the active tree or any Ksnap!
+gefs_alloc_blocks: (sb_state: u64, count: u64) -> (blk: u64) =
+    mut cur := sel4.read_u64(gc_state_vaddr + 0)
+    if cur < 2 or cur >= gc_max_sectors then
+        cur = 2
+    end if
+    mut pass: u64 = 0
+    while pass < 2 do
+        mut s := cur
+        if pass == 1 then
+            s = 2
+        end if
+        while (s + count) <= gc_max_sectors do
+            mut all_free := true
+            mut k: u64 = 0
+            while k < count do
+                if bmp_get(s + k) then
+                    all_free = false
+                    k = count
+                else
+                    k = k + 1
+                end if
+            end while
+            if all_free then
+                bmp_mark_range(s, count)
+                sel4.write_u64(gc_state_vaddr + 0, s + count)
+                if (s + count) > sel4.read_u64(sb_state + 32) then
+                    sel4.write_u64(sb_state + 32, s + count)
+                end if
+                blk = s
+                return
+            end if
+            s = s + 1
+        end while
+        pass = pass + 1
+    end while
+    blk = 0
+end gefs_alloc_blocks
+
+-- Mark all reachable blocks (A/B superblocks, active root + data, and every
+-- Ksnap root + data) and count live vs. reclaimed dead blocks.
+gefs_rebuild_bitmap: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (reclaimed: u64) =
+    bmp_clear()
+    bmp_mark_range(0, 2) -- A/B superblocks
+    active_root := sel4.read_u64(sb_state + 16)
+    if active_root >= 2 then
+        bmp_mark_range(active_root, gefs_tree_blocks)
+    end if
+    -- Mark active Kent data blocks
+    mut i: u64 = 0
+    while i < max_kv_entries do
+        e := tree_vaddr + (i * kv_stride)
+        t := sel4.read_u64(e + kv_tag)
+        if t == ktag_ent then
+            dblk := sel4.read_u64(e + kv_aux1)
+            if dblk >= 2 then
+                bmp_mark_range(dblk, 2)
+            end if
+        end if
+        i = i + 1
+    end while
+    -- Mark all Ksnap tree roots and their referenced Kent data blocks
+    i = 0
+    while i < max_kv_entries do
+        e := tree_vaddr + (i * kv_stride)
+        if sel4.read_u64(e + kv_tag) == ktag_snap then
+            sroot := sel4.read_u64(e + kv_qid)
+            if sroot >= 2 then
+                bmp_mark_range(sroot, gefs_tree_blocks)
+                if disk_ok then
+                    mut b: u64 = 0
+                    while b < gefs_tree_blocks do
+                        _ = blk_read(ipc_buf, sroot + b, snap_tree_vaddr + (b * blk_size))
+                        b = b + 1
+                    end while
+                    mut j: u64 = 0
+                    while j < max_kv_entries do
+                        se := snap_tree_vaddr + (j * kv_stride)
+                        if sel4.read_u64(se + kv_tag) == ktag_ent then
+                            sdblk := sel4.read_u64(se + kv_aux1)
+                            if sdblk >= 2 then
+                                bmp_mark_range(sdblk, 2)
+                            end if
+                        end if
+                        j = j + 1
+                    end while
+                end if
+            end if
+        end if
+        i = i + 1
+    end while
+    -- Count live and dead blocks within [2, next_alloc_blk)
+    hi := sel4.read_u64(sb_state + 32)
+    mut live: u64 = 0
+    mut dead: u64 = 0
+    mut sec: u64 = 2
+    while sec < hi and sec < gc_max_sectors do
+        if bmp_get(sec) then
+            live = live + 1
+        else
+            dead = dead + 1
+        end if
+        sec = sec + 1
+    end while
+    sel4.write_u64(gc_state_vaddr + 0, 2) -- reset alloc cursor to reclaim low dead blocks!
+    sel4.write_u64(gc_state_vaddr + 8, live)
+    sel4.write_u64(gc_state_vaddr + 16, dead)
+    reclaimed = dead
+end gefs_rebuild_bitmap
+
+-- Atomically commit the current CoW tree to fresh sectors from the bitmap allocator
 -- and flip the alternating A/B superblock (`gen & 1` -> sector 0 or 1)!
 gefs_commit: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (ok: bool) =
     if not disk_ok then
@@ -126,11 +281,10 @@ gefs_commit: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (ok: bool) =
         return
     end if
     gen := sel4.read_u64(sb_state + 8) + 1
-    new_root := sel4.read_u64(sb_state + 32)
-    -- Wrap allocator cleanly inside 1 MiB disk (2048 sectors) if needed
-    mut alloc_blk := new_root
-    if (alloc_blk + gefs_tree_blocks) >= 2000 then
-        alloc_blk = 2
+    alloc_blk := gefs_alloc_blocks(sb_state, gefs_tree_blocks)
+    if alloc_blk == 0 then
+        ok = false
+        return
     end if
     -- Write 8-sector CoW tree node to fresh blocks (old root stays intact for snapshots!)
     mut b: u64 = 0
@@ -146,7 +300,6 @@ gefs_commit: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (ok: bool) =
     sel4.write_u64(sb_state + 0, gefs_magic)
     sel4.write_u64(sb_state + 8, gen)
     sel4.write_u64(sb_state + 16, alloc_blk)
-    sel4.write_u64(sb_state + 32, alloc_blk + gefs_tree_blocks)
     csum := fnv1a_64(sb_state, 40)
     sel4.write_u64(sb_state + 40, csum)
 
@@ -154,7 +307,7 @@ gefs_commit: (ipc_buf: u64, sb_state: u64, disk_ok: bool) -> (ok: bool) =
     ok = blk_write(ipc_buf, sb_sec, sb_state)
 end gefs_commit
 
--- Allocate 2 fresh CoW data sectors, write file bytes, return (data_blk, fnv1a_hash)
+-- Allocate 2 fresh CoW data sectors from the bitmap allocator, write file bytes, return data_blk
 gefs_write_data_cow: (ipc_buf: u64, sb_state: u64, src: u64, length: u64, disk_ok: bool) -> (data_blk: u64) =
     mut z: u64 = 0
     while z < 1024 do
@@ -166,10 +319,10 @@ gefs_write_data_cow: (ipc_buf: u64, sb_state: u64, src: u64, length: u64, disk_o
         sel4.write_u8(data_vaddr + i, sel4.read_u8(src + i))
         i = i + 1
     end while
-    alloc_blk := sel4.read_u64(sb_state + 32)
-    mut blk := alloc_blk
-    if (blk + 2) >= 2000 then
-        blk = 2
+    blk := gefs_alloc_blocks(sb_state, 2)
+    if blk == 0 then
+        data_blk = 0
+        return
     end if
     if disk_ok then
         if not blk_write(ipc_buf, blk, data_vaddr) or not blk_write(ipc_buf, blk + 1, data_vaddr + blk_size) then
@@ -177,15 +330,14 @@ gefs_write_data_cow: (ipc_buf: u64, sb_state: u64, src: u64, length: u64, disk_o
             return
         end if
     end if
-    sel4.write_u64(sb_state + 32, blk + 2)
     data_blk = blk
 end gefs_write_data_cow
 
-kv_find: (tag: u64, qid: u64, key_addr: u64, key_len: u64) -> (idx: u64) =
+kv_find_in: (base: u64, tag: u64, qid: u64, key_addr: u64, key_len: u64) -> (idx: u64) =
     idx = max_kv_entries
     mut i: u64 = 0
     while i < max_kv_entries do
-        e := tree_vaddr + (i * kv_stride)
+        e := base + (i * kv_stride)
         if sel4.read_u64(e + kv_tag) == tag then
             if tag == ktag_ent or tag == ktag_snap or sel4.read_u64(e + kv_qid) == qid then
                 if ipc.mem_eq(key_addr, key_len, e + kv_key, sel4.read_u64(e + kv_klen)) then
@@ -196,6 +348,10 @@ kv_find: (tag: u64, qid: u64, key_addr: u64, key_len: u64) -> (idx: u64) =
         end if
         i = i + 1
     end while
+end kv_find_in
+
+kv_find: (tag: u64, qid: u64, key_addr: u64, key_len: u64) -> (idx: u64) =
+    idx = kv_find_in(tree_vaddr, tag, qid, key_addr, key_len)
 end kv_find
 
 kv_alloc_entry: () -> (idx: u64) =
@@ -330,6 +486,10 @@ public app_main: (ipc_buf: u64) -> none =
 
     if not mounted then
         -- Fresh disk: initialize gefs CoW B-tree and seed README.txt + hello.ldn
+        bmp_clear()
+        bmp_mark_range(0, 2)
+        sel4.write_u64(gc_state_vaddr + 0, 2)
+        sel4.write_u64(gc_state_vaddr + 24, 0)
         mut z: u64 = 0
         while z < 4096 do
             sel4.write_u64(tree_vaddr + z, 0)
@@ -349,6 +509,10 @@ public app_main: (ipc_buf: u64) -> none =
         seed_gefs_file(ipc_buf, sb_state, "hello.ldn", "public main: () -> (code: i32) = code = 0 end main\n", disk_ok)
         _ = gefs_commit(ipc_buf, sb_state, disk_ok)
     end if
+    -- Rebuild live-block bitmap on mount/init so CoW allocator has exact reachability
+    _ = gefs_rebuild_bitmap(ipc_buf, sb_state, disk_ok)
+    -- Start fresh allocations after high-water mark until explicit GC or wrap
+    sel4.write_u64(gc_state_vaddr + 0, sel4.read_u64(sb_state + 32))
 
     scratch := ipc_buf + sel4.ipc_scratch_offset
     payload := ipc_buf + ipc.payload_offset
@@ -610,6 +774,192 @@ public app_main: (ipc_buf: u64) -> none =
             end if
         end if
 
+        -- OP_SNAP_LS: list all Ksnap entries (`<name> (gen=<G>, root=<B>)\n`)
+        if op == ipc.op_snap_ls then
+            if (badge & ipc.cap_right_ro) == 0 then
+                rep_st = ipc.status_perm_denied
+            else
+                mut pos: u64 = 0
+                mut i: u64 = 0
+                while i < max_kv_entries do
+                    e := tree_vaddr + (i * kv_stride)
+                    if sel4.read_u64(e + kv_tag) == ktag_snap then
+                        klen := sel4.read_u64(e + kv_klen)
+                        mut k: u64 = 0
+                        while k < klen and k < max_key_len and pos < 800 do
+                            sel4.write_u8(payload + pos, sel4.read_u8(e + kv_key + k))
+                            pos = pos + 1
+                            k = k + 1
+                        end while
+                        pos = append_str(payload, pos, " (gen=")
+                        pos = append_dec(payload, pos, sel4.read_u64(e + kv_aux0))
+                        pos = append_str(payload, pos, ", root_blk=")
+                        pos = append_dec(payload, pos, sel4.read_u64(e + kv_qid))
+                        pos = append_str(payload, pos, ")\n")
+                    end if
+                    i = i + 1
+                end while
+                if pos == 0 then
+                    pos = append_str(payload, pos, "(no snapshots)\n")
+                end if
+                rep_st = ipc.status_ok
+                rep_mr1 = pos
+                rep_len = ipc.inline_msg_len(pos)
+            end if
+        end if
+
+        -- OP_SNAP_READ: mr1=snap_len, mr2=file_len, payload=<snap><file>
+        -- Loads the immutable snapshot CoW tree into `snap_tree_vaddr`, resolves `<file>`,
+        -- reads its CoW data blocks, and verifies FNV-1a checksum!
+        if op == ipc.op_snap_read then
+            if (badge & ipc.cap_right_ro) == 0 then
+                rep_st = ipc.status_perm_denied
+            else
+                slen := arg1
+                flen := arg2
+                if slen == 0 or slen > max_key_len or flen == 0 or flen > max_key_len or (slen + flen) > recv_bytes then
+                    rep_st = ipc.status_invalid_op
+                else
+                    sidx := kv_find(ktag_snap, 0, payload, slen)
+                    if sidx < max_kv_entries then
+                        sroot := sel4.read_u64(tree_vaddr + (sidx * kv_stride) + kv_qid)
+                        -- Copy filename out of payload before blk_read overwrites payload
+                        fname_tmp := stage_vaddr
+                        mut i: u64 = 0
+                        while i < flen do
+                            sel4.write_u8(fname_tmp + i, sel4.read_u8(payload + slen + i))
+                            i = i + 1
+                        end while
+                        mut read_ok := true
+                        mut b: u64 = 0
+                        while b < gefs_tree_blocks do
+                            if not blk_read(ipc_buf, sroot + b, snap_tree_vaddr + (b * blk_size)) then
+                                read_ok = false
+                            end if
+                            b = b + 1
+                        end while
+                        if read_ok then
+                            fidx := kv_find_in(snap_tree_vaddr, ktag_ent, 0, fname_tmp, flen)
+                            if fidx < max_kv_entries then
+                                fe := snap_tree_vaddr + (fidx * kv_stride)
+                                dlen := sel4.read_u64(fe + kv_aux0)
+                                dblk := sel4.read_u64(fe + kv_aux1)
+                                dhash := sel4.read_u64(fe + kv_aux2)
+                                if blk_read(ipc_buf, dblk, data_vaddr) and blk_read(ipc_buf, dblk + 1, data_vaddr + blk_size) then
+                                    if fnv1a_64(data_vaddr, dlen) == dhash then
+                                        mut k: u64 = 0
+                                        while k < dlen and k < max_file_bytes do
+                                            sel4.write_u8(payload + k, sel4.read_u8(data_vaddr + k))
+                                            k = k + 1
+                                        end while
+                                        rep_st = ipc.status_ok
+                                        rep_mr1 = k
+                                        rep_len = ipc.inline_msg_len(k)
+                                    else
+                                        rep_st = ipc.status_io_err
+                                    end if
+                                else
+                                    rep_st = ipc.status_io_err
+                                end if
+                            else
+                                rep_st = ipc.status_not_found
+                            end if
+                        else
+                            rep_st = ipc.status_io_err
+                        end if
+                    else
+                        rep_st = ipc.status_not_found
+                    end if
+                end if
+            end if
+        end if
+
+        -- OP_SNAP_ROLLBACK: mr1=snap_len, payload=<snap_name>
+        -- Restores the snapshot's CoW tree (preserving existing Ksnap entries) and commits!
+        if op == ipc.op_snap_rollback then
+            if (badge & ipc.cap_right_wo) == 0 then
+                rep_st = ipc.status_perm_denied
+            else
+                slen := arg1
+                if slen == 0 or slen > max_key_len or slen > recv_bytes then
+                    rep_st = ipc.status_invalid_op
+                else
+                    sidx := kv_find(ktag_snap, 0, payload, slen)
+                    if sidx < max_kv_entries then
+                        sroot := sel4.read_u64(tree_vaddr + (sidx * kv_stride) + kv_qid)
+                        mut read_ok := true
+                        mut b: u64 = 0
+                        while b < gefs_tree_blocks do
+                            if not blk_read(ipc_buf, sroot + b, snap_tree_vaddr + (b * blk_size)) then
+                                read_ok = false
+                            end if
+                            b = b + 1
+                        end while
+                        if read_ok then
+                            -- Copy current Ksnap entries into snap_tree_vaddr if not already present
+                            mut i: u64 = 0
+                            while i < max_kv_entries do
+                                ce := tree_vaddr + (i * kv_stride)
+                                if sel4.read_u64(ce + kv_tag) == ktag_snap then
+                                    cklen := sel4.read_u64(ce + kv_klen)
+                                    if kv_find_in(snap_tree_vaddr, ktag_snap, 0, ce + kv_key, cklen) == max_kv_entries then
+                                        mut dst_slot: u64 = 0
+                                        while dst_slot < max_kv_entries and sel4.read_u64(snap_tree_vaddr + (dst_slot * kv_stride) + kv_tag) <> ktag_empty do
+                                            dst_slot = dst_slot + 1
+                                        end while
+                                        if dst_slot < max_kv_entries then
+                                            de := snap_tree_vaddr + (dst_slot * kv_stride)
+                                            mut w: u64 = 0
+                                            while w < kv_stride do
+                                                sel4.write_u64(de + w, sel4.read_u64(ce + w))
+                                                w = w + 8
+                                            end while
+                                        end if
+                                    end if
+                                end if
+                                i = i + 1
+                            end while
+                            -- Replace active tree with restored snapshot tree and commit atomically
+                            mut z: u64 = 0
+                            while z < 4096 do
+                                sel4.write_u64(tree_vaddr + z, sel4.read_u64(snap_tree_vaddr + z))
+                                z = z + 8
+                            end while
+                            if gefs_commit(ipc_buf, sb_state, disk_ok) then
+                                rep_st = ipc.status_ok
+                                rep_mr1 = sel4.read_u64(sb_state + 8)
+                            else
+                                rep_st = ipc.status_io_err
+                            end if
+                        else
+                            rep_st = ipc.status_io_err
+                        end if
+                    else
+                        rep_st = ipc.status_not_found
+                    end if
+                end if
+            end if
+        end if
+
+        -- OP_GC: mark-and-sweep dead-block GC across active tree + all Ksnap roots
+        if op == ipc.op_gc then
+            if (badge & ipc.cap_right_wo) == 0 then
+                rep_st = ipc.status_perm_denied
+            else
+                reclaimed := gefs_rebuild_bitmap(ipc_buf, sb_state, disk_ok)
+                sel4.write_u64(gc_state_vaddr + 24, sel4.read_u64(gc_state_vaddr + 24) + 1)
+                mut pos: u64 = 0
+                pos = append_str(payload, pos, "gefs GC: live=")
+                pos = append_dec(payload, pos, sel4.read_u64(gc_state_vaddr + 8))
+                pos = append_str(payload, pos, " blks, reclaimed=")
+                pos = append_dec(payload, pos, reclaimed)
+                pos = append_str(payload, pos, " dead blks (alloc cursor reset to blk 2)\n")
+                rep_st = ipc.status_ok
+                rep_mr1 = pos
+                rep_len = ipc.inline_msg_len(pos)
+            end if
+        end if
+
         -- OP_STAT: return live gefs CoW B-tree telemetry
         if op == ipc.op_stat then
             mut n_files: u64 = 0
@@ -634,14 +984,18 @@ public app_main: (ipc_buf: u64) -> none =
             pos = append_dec(payload, pos, sel4.read_u64(sb_state + 8))
             pos = append_str(payload, pos, "\n  CoW root blk: ")
             pos = append_dec(payload, pos, sel4.read_u64(sb_state + 16))
-            pos = append_str(payload, pos, "\n  Next CoW blk: ")
+            pos = append_str(payload, pos, "\n  High-water:   ")
             pos = append_dec(payload, pos, sel4.read_u64(sb_state + 32))
+            pos = append_str(payload, pos, "\n  Alloc cursor: ")
+            pos = append_dec(payload, pos, sel4.read_u64(gc_state_vaddr + 0))
             pos = append_str(payload, pos, "\n  Kent files:   ")
             pos = append_dec(payload, pos, n_files)
             pos = append_str(payload, pos, "\n  Kxattrs:      ")
             pos = append_dec(payload, pos, n_xattrs)
             pos = append_str(payload, pos, "\n  Ksnaps:       ")
             pos = append_dec(payload, pos, n_snaps)
+            pos = append_str(payload, pos, "\n  GC runs:      ")
+            pos = append_dec(payload, pos, sel4.read_u64(gc_state_vaddr + 24))
             pos = append_str(payload, pos, "\n")
             rep_st = ipc.status_ok
             rep_mr1 = pos

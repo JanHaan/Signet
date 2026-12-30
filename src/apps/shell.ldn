@@ -41,8 +41,33 @@ blk_sector_size: u64 = 512
 -- ASCII parsing helpers
 ascii_lf: u8 = 10
 ascii_space: u8 = 32
+ascii_amp: u8 = 38
 ascii_zero: u8 = 48
 ascii_nine: u8 = 57
+
+print_dec: (ipc_buf: u64, val: u64) -> none =
+    tmp := ipc_buf + off_reply_tmp
+    if val == 0 then
+        sel4.write_u8(tmp, ascii_zero)
+        ipc.console_write_buf(ipc_buf, cap_console, tmp, 1)
+        return
+    end if
+    mut buf: [24]u8 = zeroed
+    mut n := val
+    mut cnt: usize = 0
+    while n > 0 do
+        buf[cnt] = ascii_zero + u8(n % 10)
+        cnt = cnt + 1
+        n = n / 10
+    end while
+    mut p: u64 = 0
+    while cnt > 0 do
+        cnt = cnt - 1
+        sel4.write_u8(tmp + p, buf[cnt])
+        p = p + 1
+    end while
+    ipc.console_write_buf(ipc_buf, cap_console, tmp, p)
+end print_dec
 
 -- Copy up to `max_reply_copy` bytes from `ipc_buf + ipc.payload_offset` into
 -- `off_reply_tmp` and print them to `cap_console`. Staging is required because
@@ -120,32 +145,42 @@ shell_write_cmd: (ipc_buf: u64, vfs_cap: u64, args_addr: u64, args_len: u64) -> 
     end if
 end shell_write_cmd
 
--- Parse `[--ro|--rw] <hello|edit>`, spawn non-blocking via `op_spawn`, and wait
--- asynchronously via `op_wait(pid)` until the child exits and its 256 KiB slab is reaped.
+-- Parse `[--ro|--rw] <hello|edit> [&]`, spawn non-blocking via `op_spawn`.
+-- If trailing `&` is given, returns immediately to prompt (reap later with `wait <job>`);
+-- otherwise waits asynchronously via `op_wait(pid)` until the child exits.
 shell_run_cmd: (ipc_buf: u64, args_addr: u64, args_len: u64) -> none =
     scratch := ipc_buf + sel4.ipc_scratch_offset
+    mut is_bg := false
+    mut eff_len := args_len
+    if eff_len >= 2 and sel4.read_u8(args_addr + eff_len - 1) == ascii_amp then
+        is_bg = true
+        eff_len = eff_len - 1
+        while eff_len > 0 and sel4.read_u8(args_addr + eff_len - 1) == ascii_space do
+            eff_len = eff_len - 1
+        end while
+    end if
     mut app_id: u64 = 0
     mut vfs_policy: u64 = ipc.cap_right_rw
-    if ipc.buf_starts_with(args_addr, args_len, "hello") then
+    if ipc.buf_starts_with(args_addr, eff_len, "hello") then
         app_id = ipc.app_id_hello
     end if
-    if ipc.buf_starts_with(args_addr, args_len, "edit") then
+    if ipc.buf_starts_with(args_addr, eff_len, "edit") then
         app_id = ipc.app_id_edit
         vfs_policy = ipc.cap_right_rw
     end if
-    if ipc.buf_starts_with(args_addr, args_len, "--ro edit") then
+    if ipc.buf_starts_with(args_addr, eff_len, "--ro edit") then
         app_id = ipc.app_id_edit
         vfs_policy = ipc.cap_right_ro
     end if
-    if ipc.buf_starts_with(args_addr, args_len, "--rw edit") then
+    if ipc.buf_starts_with(args_addr, eff_len, "--rw edit") then
         app_id = ipc.app_id_edit
         vfs_policy = ipc.cap_right_rw
     end if
-    if ipc.buf_starts_with(args_addr, args_len, "--ro hello") then
+    if ipc.buf_starts_with(args_addr, eff_len, "--ro hello") then
         app_id = ipc.app_id_hello
         vfs_policy = ipc.cap_right_ro
     end if
-    if ipc.buf_starts_with(args_addr, args_len, "--rw hello") then
+    if ipc.buf_starts_with(args_addr, eff_len, "--rw hello") then
         app_id = ipc.app_id_hello
         vfs_policy = ipc.cap_right_rw
     end if
@@ -155,19 +190,53 @@ shell_run_cmd: (ipc_buf: u64, args_addr: u64, args_len: u64) -> none =
         st := sel4.read_u64(scratch + 16)
         pid := sel4.read_u64(scratch + 24)
         if st == ipc.status_ok then
-            wtag := sel4.msg_info_new(0, 0, 0, 2)
-            sel4.syscall_raw(sel4.sys_call, cap_procmgr, wtag, ipc.op_wait, pid, 0, 0, scratch)
-            wst := sel4.read_u64(scratch + 16)
-            if wst <> ipc.status_ok then
-                ipc.console_write(ipc_buf, cap_console, "wait failed\n")
+            if is_bg then
+                ipc.console_write(ipc_buf, cap_console, "[bg] spawned job ")
+                print_dec(ipc_buf, pid)
+                ipc.console_write(ipc_buf, cap_console, "\n")
+            else
+                wtag := sel4.msg_info_new(0, 0, 0, 2)
+                sel4.syscall_raw(sel4.sys_call, cap_procmgr, wtag, ipc.op_wait, pid, 0, 0, scratch)
+                wst := sel4.read_u64(scratch + 16)
+                if wst <> ipc.status_ok then
+                    ipc.console_write(ipc_buf, cap_console, "wait failed\n")
+                end if
             end if
         else
             ipc.console_write(ipc_buf, cap_console, "spawn failed\n")
         end if
     else
-        ipc.console_write(ipc_buf, cap_console, "usage: run [--ro|--rw] <hello|edit>\n")
+        ipc.console_write(ipc_buf, cap_console, "usage: run [--ro|--rw] <hello|edit> [&]\n")
     end if
 end shell_run_cmd
+
+-- Wait for a background job (`wait <job>`) via `procmgr` `op_wait`.
+shell_wait_cmd: (ipc_buf: u64, args_addr: u64, args_len: u64) -> none =
+    mut pid: u64 = 0
+    mut i: u64 = 0
+    while i < args_len do
+        c := sel4.read_u8(args_addr + i)
+        if c >= ascii_zero and c <= ascii_nine then
+            pid = (pid * 10) + u64(c - ascii_zero)
+        end if
+        i = i + 1
+    end while
+    if pid == 0 then
+        ipc.console_write(ipc_buf, cap_console, "usage: wait <job>\n")
+        return
+    end if
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    wtag := sel4.msg_info_new(0, 0, 0, 2)
+    sel4.syscall_raw(sel4.sys_call, cap_procmgr, wtag, ipc.op_wait, pid, 0, 0, scratch)
+    wst := sel4.read_u64(scratch + 16)
+    if wst == ipc.status_ok then
+        ipc.console_write(ipc_buf, cap_console, "[bg] job ")
+        print_dec(ipc_buf, pid)
+        ipc.console_write(ipc_buf, cap_console, " reaped (256 KiB slab revoked)\n")
+    else
+        ipc.console_write(ipc_buf, cap_console, "wait failed (unknown job)\n")
+    end if
+end shell_wait_cmd
 
 -- Set a `gefs` Kxattr extended attribute: `xattr-set <file> <key> <val>`.
 shell_xattr_set: (ipc_buf: u64, args_addr: u64, args_len: u64) -> none =
@@ -269,7 +338,7 @@ shell_snap: (ipc_buf: u64, args_addr: u64, args_len: u64) -> none =
     scratch := ipc_buf + sel4.ipc_scratch_offset
     payload := ipc_buf + ipc.payload_offset
     mut i: u64 = 0
-    while i < args_len and i < 40 do
+    while i < args_len and i < 32 do
         sel4.write_u8(payload + i, sel4.read_u8(args_addr + i))
         i = i + 1
     end while
@@ -282,6 +351,65 @@ shell_snap: (ipc_buf: u64, args_addr: u64, args_len: u64) -> none =
         ipc.console_write(ipc_buf, cap_console, "snapshot error\n")
     end if
 end shell_snap
+
+-- Read a file as it existed inside an immutable `gefs` snapshot: `snap-cat <snap> <file>`.
+shell_snap_cat: (ipc_buf: u64, args_addr: u64, args_len: u64) -> none =
+    mut sp: u64 = 0
+    while sp < args_len and sel4.read_u8(args_addr + sp) <> ascii_space do
+        sp = sp + 1
+    end while
+    if sp == 0 or sp + 1 >= args_len then
+        ipc.console_write(ipc_buf, cap_console, "usage: snap-cat <snap> <file>\n")
+        return
+    end if
+    slen := sp
+    fstart := sp + 1
+    flen := args_len - fstart
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    payload := ipc_buf + ipc.payload_offset
+    mut i: u64 = 0
+    while i < slen do
+        sel4.write_u8(payload + i, sel4.read_u8(args_addr + i))
+        i = i + 1
+    end while
+    i = 0
+    while i < flen do
+        sel4.write_u8(payload + slen + i, sel4.read_u8(args_addr + fstart + i))
+        i = i + 1
+    end while
+    tag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(slen + flen))
+    sel4.syscall_raw(sel4.sys_call, cap_vfs_rw, tag, ipc.op_snap_read, slen, flen, 0, scratch)
+    st := sel4.read_u64(scratch + 16)
+    n := sel4.read_u64(scratch + 24)
+    if st == ipc.status_ok then
+        print_ipc_payload(ipc_buf, n)
+    else
+        ipc.console_write(ipc_buf, cap_console, "snapshot or file not found\n")
+    end if
+end shell_snap_cat
+
+-- Roll back active `gefs` tree to a named snapshot: `snap-rollback <snap>`.
+shell_snap_rollback: (ipc_buf: u64, args_addr: u64, args_len: u64) -> none =
+    if args_len == 0 then
+        ipc.console_write(ipc_buf, cap_console, "usage: snap-rollback <snap>\n")
+        return
+    end if
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    payload := ipc_buf + ipc.payload_offset
+    mut i: u64 = 0
+    while i < args_len and i < 32 do
+        sel4.write_u8(payload + i, sel4.read_u8(args_addr + i))
+        i = i + 1
+    end while
+    tag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(i))
+    sel4.syscall_raw(sel4.sys_call, cap_vfs_rw, tag, ipc.op_snap_rollback, i, 0, 0, scratch)
+    st := sel4.read_u64(scratch + 16)
+    if st == ipc.status_ok then
+        ipc.console_write(ipc_buf, cap_console, "rolled back to snapshot (atomic CoW commit)\n")
+    else
+        ipc.console_write(ipc_buf, cap_console, "rollback failed (snapshot not found?)\n")
+    end if
+end shell_snap_rollback
 
 -- Read a 512-byte sector from `cap_blk` and print its NUL-terminated ASCII prefix.
 shell_blk_read: (ipc_buf: u64, args_addr: u64, args_len: u64) -> none =
@@ -354,15 +482,20 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
     if ipc.buf_starts_with(line_buf, line_len, "help") then
         ipc.console_write(ipc_buf, cap_console, "  ls                      list gefs files\n")
         ipc.console_write(ipc_buf, cap_console, "  fsstat                  gefs CoW B-tree generation & telemetry\n")
+        ipc.console_write(ipc_buf, cap_console, "  fsgc                    run gefs mark-and-sweep dead-block GC\n")
         ipc.console_write(ipc_buf, cap_console, "  cat <file>              read checksummed file via vfsd\n")
         ipc.console_write(ipc_buf, cap_console, "  write <f> <txt>         CoW write via RW cap (slot 2)\n")
         ipc.console_write(ipc_buf, cap_console, "  ro-write <f> <txt>      attempt write via RO cap (slot 3)\n")
         ipc.console_write(ipc_buf, cap_console, "  xattr-set <f> <k> <v>   set gefs Kxattr metadata\n")
         ipc.console_write(ipc_buf, cap_console, "  xattr-get <f> <k>       get gefs Kxattr metadata\n")
         ipc.console_write(ipc_buf, cap_console, "  snap <name>             create O(1) gefs CoW snapshot\n")
+        ipc.console_write(ipc_buf, cap_console, "  snap-ls                 list all gefs CoW snapshots\n")
+        ipc.console_write(ipc_buf, cap_console, "  snap-cat <snap> <file>  read file from immutable snapshot\n")
+        ipc.console_write(ipc_buf, cap_console, "  snap-rollback <snap>    atomically roll back fs to snapshot\n")
         ipc.console_write(ipc_buf, cap_console, "  caps                    live dynamic /proc/caps from procmgr\n")
         ipc.console_write(ipc_buf, cap_console, "  ps                      live procmgr status & 256 KiB slab reclaims\n")
-        ipc.console_write(ipc_buf, cap_console, "  run [--ro|--rw] <app>   spawn+wait hello or edit (untyped slab)\n")
+        ipc.console_write(ipc_buf, cap_console, "  run [--ro|--rw] <app> [&] spawn hello/edit (trailing & = bg job)\n")
+        ipc.console_write(ipc_buf, cap_console, "  wait <job>              wait for & reap background job\n")
         ipc.console_write(ipc_buf, cap_console, "  blk-read <sec>          read persistent sector via blkd\n")
         ipc.console_write(ipc_buf, cap_console, "  blk-write <sec> <txt>   write persistent sector via blkd\n")
         ipc.console_write(ipc_buf, cap_console, "  host-ls                 list live host directory via 9pd (/host)\n")
@@ -379,6 +512,17 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
         return
     end if
 
+    if ipc.buf_starts_with(line_buf, line_len, "fsgc") then
+        tag := sel4.msg_info_new(0, 0, 0, 2)
+        sel4.syscall_raw(sel4.sys_call, cap_vfs_rw, tag, ipc.op_gc, 0, 0, 0, scratch)
+        if sel4.read_u64(scratch + 16) == ipc.status_ok then
+            print_ipc_payload(ipc_buf, sel4.read_u64(scratch + 24))
+        else
+            ipc.console_write(ipc_buf, cap_console, "fsgc error\n")
+        end if
+        return
+    end if
+
     if ipc.buf_starts_with(line_buf, line_len, "xattr-set ") then
         shell_xattr_set(ipc_buf, line_buf + 10, line_len - 10)
         return
@@ -389,8 +533,32 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
         return
     end if
 
+    if ipc.buf_starts_with(line_buf, line_len, "snap-ls") then
+        tag := sel4.msg_info_new(0, 0, 0, 2)
+        sel4.syscall_raw(sel4.sys_call, cap_vfs_rw, tag, ipc.op_snap_ls, 0, 0, 0, scratch)
+        if sel4.read_u64(scratch + 16) == ipc.status_ok then
+            print_ipc_payload(ipc_buf, sel4.read_u64(scratch + 24))
+        end if
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "snap-cat ") then
+        shell_snap_cat(ipc_buf, line_buf + 9, line_len - 9)
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "snap-rollback ") then
+        shell_snap_rollback(ipc_buf, line_buf + 14, line_len - 14)
+        return
+    end if
+
     if ipc.buf_starts_with(line_buf, line_len, "snap ") then
         shell_snap(ipc_buf, line_buf + 5, line_len - 5)
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "wait ") then
+        shell_wait_cmd(ipc_buf, line_buf + 5, line_len - 5)
         return
     end if
 

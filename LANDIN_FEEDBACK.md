@@ -1,6 +1,6 @@
-# Landin Compiler & Toolchain Feedback from Landin-OS
+# Landin Compiler & Toolchain Feedback from Signet
 
-Notes on Landin / `refine` ergonomics and missing capabilities encountered while building Landin-OS atop raw seL4 (`aarch64`).
+Notes on Landin / `refine` ergonomics and missing capabilities encountered while building **Signet** atop raw seL4 (`aarch64`).
 
 ## 1. Freestanding `arm64` target for `refine build`
 - **Current state:** `refine targets` supports `linux-arm64` (hosted Linux, links with `_landin_start`), and firmware targets (`cortex-m0`, `rv32`, `xtensa`) that accept `--linker-script` and `--firmware-entry`, but there is no freestanding `arm64` (e.g. `arm64-freestanding` / `aarch64-none`) target.
@@ -13,7 +13,12 @@ Notes on Landin / `refine` ergonomics and missing capabilities encountered while
 - **Desired:** Once freestanding `arm64` exists (or for any freestanding build), allow `link(section: ..., align: ..., keep)` so `.signet.caps` manifests can live directly inside each app's main `.ldn` file.
 
 ## 3. ELF support in the Landin standard library
-- **Current state:** Signet's ELF64 loader (`spawn_elf_manifest`) manually decodes ELF64 header fields, program headers (`PT_LOAD`, `PT_SIGNET_CAPS`), and byte offsets with raw `read_u16`/`read_u32`/`read_u64`.
+- **Current state:** Signet's ELF64 loader (`load_elf_manifest`) manually decodes ELF64 header fields, program headers (`PT_LOAD`, `PT_SIGNET_CAPS`), and byte offsets with raw `read_u16`/`read_u32`/`read_u64`.
 - **Desired:** First-class ELF (ELF64/ELF32) parsing/inspection support in Landin's standard library (headers, program headers, sections, custom OS-specific segments like `.signet.caps`, usable in both hosted and freestanding builds).
+
+## 4. Explicit wrapping integer arithmetic for hashes & checksums
+- **Current state:** Standard integer arithmetic (`*`, `+`, `-`) traps on overflow in Landin — great as a default, but implementing modulo-$2^{64}$ hashes like 64-bit FNV-1a (`hash = hash * 0x100000001B3`) in `vfsd.elf` triggers a runtime overflow trap (`trap: overflow`) with no built-in wrapping operator or intrinsic.
+- **Workaround:** Added a 1-instruction `mul_wrap` helper using `assembler.block("mul {r}, {x}, {y}", ...)`.
+- **Desired:** Explicit wrapping arithmetic operators or stdlib/builtin intrinsics (e.g. `wrapping_mul`, `wrapping_add`, `wrapping_sub`, or `*%` / `+%`) that work in freestanding builds without inline assembly.
 
 

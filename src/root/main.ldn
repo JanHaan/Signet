@@ -854,10 +854,12 @@ public root_main: (bi: u64) -> none =
                                 pos = append_str(payload, pos, "edit.elf   ")
                             end if
                             if pst == proc_state_running then
-                                pos = append_str(payload, pos, "running  256K slab, vfs=")
+                                pos = append_str(payload, pos, "running  job=")
                             else
-                                pos = append_str(payload, pos, "exited   256K slab, vfs=")
+                                pos = append_str(payload, pos, "exited   job=")
                             end if
+                            pos = append_dec(payload, pos, s)
+                            pos = append_str(payload, pos, ", 256K slab, vfs=")
                             if sel4.read_u64(pe + pe_vfs_rights) == ipc.cap_right_ro then
                                 pos = append_str(payload, pos, "RO\n")
                             else

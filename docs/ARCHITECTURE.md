@@ -8,15 +8,15 @@
 
 1. **Zero Ambient Authority:** Every process — including hardware drivers, filesystems, and the shell — starts with an empty CSpace except for the exact capabilities minted by its parent.
 2. **Uniform `.signet.caps` Manifests:** Every executable is a static ELF64 binary carrying a `PT_SIGNET_CAPS` (`0x6553474E`) segment declaring its required capabilities. At launch, `procmgr` mints strictly the intersection `(manifest request) ∩ (caller policy & held caps)`.
-3. **Minimal TCB (`root` / `procmgr`):** The root task owns physical memory (`Untyped`), `ASIDPool`, `IRQControl`, and the root `CNode`. It unpacks the **USTAR `tar` initrd**, boots core drivers and services using `.signet.caps`, and then serves only process/memory management (`SPAWN`, `WAIT`, `REAP`, `PS`, `VMO_ALLOC`). Zero drivers, filesystems, or shell logic live in `root`.
+3. **Minimal TCB (`root` / `procmgr`):** The root task owns physical memory (`Untyped`), `ASIDPool`, `IRQControl`, and the root `CNode`. It unpacks the **USTAR `tar` initrd**, boots isolated drivers and services using `.signet.caps`, carves **reusable 256 KiB per-process untyped slabs**, and runs a unified non-blocking event loop serving `OP_SPAWN`, `OP_WAIT` (deferred via `CNodeSaveCaller`), `OP_PS`, and live dynamic `/proc/caps` (`OP_CAPS`). When a child exits or faults, a single `CNodeRevoke` on its untyped slab reclaims **100% of its physical RAM** (`CNode`, `VSpace`, `PageTable`s, `TCB`, ELF frames, IPC buffer, and 16 KiB stack). Zero drivers, filesystems, or shell logic live in `root`.
 4. **Two-Plane Hybrid I/O:**
-   - **Control Plane (Fuchsia/9P-inspired synchronous RPC):** `seL4_Call` over badged Endpoints speaking the 8-op Signet Capability Protocol (`WALK`, `OPEN`, `READ`, `WRITE`, `STAT`, `LIST`, `CREATE`, `CLOSE`).
-   - **Data Plane (`sring` — `io_uring` / seL4 `sDDF` / WinNT IOCP-inspired):** Lock-free shared-memory Submission/Completion Queue (SQ/CQ) rings in 4 KiB VMOs paired with `seL4_Notification` doorbells and bound hardware IRQs (`seL4_TCB_BindNotification`) for zero-CPU idle and batched zero-copy I/O.
-5. **Fuchsia-Style Flat Client Namespace:** Each process holds a lightweight client-side prefix mount table in `lib/signet` (e.g. `/dev/cons -> slot 1`, `/ -> slot 2`, `/host -> slot 3`, `/proc -> slot 4`) for Plan 9 path ergonomics with zero extra IPC hops.
+   - **Control Plane (Fuchsia/9P-inspired synchronous RPC):** `seL4_Call` over badged Endpoints speaking the Signet Capability Protocol (`WALK`, `OPEN`, `READ`, `WRITE`, `STAT`, `LIST`, `CREATE`, `CLOSE`, plus `gefs` extensions `SETXATTR`, `GETXATTR`, `SNAP`, `SNAP_LS`, `SNAP_READ`, `SNAP_ROLLBACK`, `GC`). All endpoints use least-privilege rights (`Write|GrantReply = 9` for clients, `Read = 2` for servers, `Write = 1` for completion senders).
+   - **Data Plane (`sring` — `io_uring` / seL4 `sDDF` / WinNT IOCP-inspired):** Lock-free shared-memory Submission/Completion Queue rings (`lib/sring/sring.ldn`) paired with `seL4_Notification` doorbells and bound hardware IRQs (`seL4_TCB_BindNotification`, e.g. PL011 IRQ 33 in `uartd.elf`) for zero-CPU idle and batched I/O.
+5. **Strict Hardware Isolation:** All userland ELFs enforce **W^X** (`PT_LOAD` segment permissions mapped with `ExecuteNever` on data/stacks/IPC/MMIO and `ARMPageUnify_Instruction` on `.text`), zeroed frames, and badged `fault_ep` isolation so a faulting child is reaped cleanly without affecting the OS.
 6. **Three-Tier Storage Stack:**
-   - **Boot `initrd`:** Standard **USTAR `tar`** archive embedded in the boot image (`uartd.elf`, `blkd.elf`, `9pd.elf`, `vfsd.elf`, `shell.elf`, `edit.elf`, `hello.elf`).
-   - **Host Share (`/host`):** Isolated **`virtio-9p`** driver (`9pd.elf`) speaking Plan 9 9P2000 over VirtIO for frictionless host file sharing in QEMU.
-   - **Persistent Disk (`/`):** **`gefs`-style CoW B-tree** running in `vfsd.elf` atop `blkd.elf` (`virtio-blk`) — unified tagged KV store (`Kent`, `Kdat`, `Kup`, `Ksnap`) plus **`Kxattr`** (inline ≤ 256 B / extent-backed > 256 B) for Signet extended attributes, checksummed blocks, and O(1) snapshots.
+   - **Boot `initrd`:** Standard **USTAR `tar`** archive embedded in the boot image (`uartd.elf`, `blkd.elf`, `ninepd.elf`, `vfsd.elf`, `shell.elf`, `edit.elf`, `hello.elf`).
+   - **Host Share (`/host`):** Isolated **`virtio-9p`** driver (`ninepd.elf`) speaking Plan 9 9P2000.L over VirtIO-MMIO v2 for live host file access in QEMU (`host-ls`, `host-cat`).
+   - **Persistent Disk (`/`):** **`gefs`-style CoW B-tree** running in `vfsd.elf` atop `blkd.elf` (`virtio-blk`) — alternating A/B atomic superblocks (sectors `0`/`1`), 64-bit FNV-1a checksummed blocks, unified tagged KV store (`Kent`, `Kxattr`, `Ksnap`), O(1) CoW snapshots (`snap`, `snap-ls`, `snap-cat`, `snap-rollback`), and mark-and-sweep dead-block GC (`fsgc`).
 
 ---
 
@@ -82,35 +82,34 @@ sequenceDiagram
     participant VFS as vfsd.elf
     participant App as edit.elf (Fresh VSpace)
 
-    Shell->>Proc: OP_SPAWN(name="edit.elf", policy=VFS:RO)
+    Shell->>Proc: OP_SPAWN(app_id=edit, policy=VFS:RO)
     Proc->>Proc: Lookup "edit.elf" in USTAR tar initrd
-    Proc->>Proc: Allocate VSpace + ASID, load PT_LOAD segments
-    Proc->>Proc: Parse PT_SIGNET_CAPS -> intersect VFS(RW & RO) = RO (badge=1)
-    Proc->>Proc: Record PID & caps in live proc table; resume TCB
-    Proc-->>Shell: reply(OK, pid)
-    Shell->>Proc: OP_WAIT(pid)
+    Proc->>Proc: Allocate all objects from 256 KiB per-process untyped slab
+    Proc->>Proc: Enforce W^X + ARMPageUnify_Instruction; intersect VFS(RW & RO) = RO (badge=1)
+    Proc->>Proc: Record job in live proc table; resume TCB
+    Proc-->>Shell: reply(OK, job_id) [non-blocking]
+    Shell->>Proc: OP_WAIT(job_id) [or continue immediately if background `&`]
     App->>VFS: OP_READ("README.txt") [kernel stamps badge=1]
-    VFS-->>App: OK + bytes
+    VFS-->>App: OK + FNV-1a verified bytes
     App->>VFS: OP_WRITE("README.txt", ...) [kernel stamps badge=1]
     VFS-->>App: ERR_PERM_DENIED
-    App->>Proc: DONE notification
-    Proc->>Proc: reap(pid): CNodeRevoke + recycle frames, TCB & CSlots
-    Proc-->>Shell: OP_WAIT reply(OK, exit_code)
+    App->>Proc: DONE notification (badge = 0x1000 | job_id)
+    Proc->>Proc: reap_proc(job_id): CNodeRevoke(slab) -> 100% RAM reclaimed + recycle CSlots
+    Proc-->>Shell: OP_WAIT reply(OK)
 ```
 
 ---
 
-## 4. `gefs`-Style CoW B-Tree + `Kxattr` Storage Model
+## 4. `gefs`-Style CoW B-Tree + `Kxattr` + Dead-Block GC Storage Model
 
-Every persistent filesystem state in `vfsd.elf` lives in a single **CoW B-tree** (starting as a clean CoW B+tree and upgradable to Bε pivot write-buffers without changing the key schema):
+Every persistent filesystem state in `vfsd.elf` lives in a **CoW B-tree** backed by alternating A/B atomic superblocks (sectors `0` & `1`, magic `"GEFSSGN1"`, 64-bit FNV-1a checksum) and a **mark-and-sweep live-block bitmap allocator** that protects both the active tree and all immutable `Ksnap` snapshots:
 
-| Key Tag | Key | Value | Purpose |
+| Key Tag | Key | Value | Status & Purpose |
 | :--- | :--- | :--- | :--- |
-| `Kent` | `(parent_qid, name)` | `Stat` (`qid`, `mode`, `size`, `mtime`, `atime`, `uid`, `gid`) | Directory entry + inline metadata |
-| `Kdat` | `(qid, block_offset)` | `BlockPtr(pblk, hash64)` | Checksummed 4 KiB data block pointer |
-| `Kup` | `(qid)` | `(parent_qid, name)` | Parent back-pointer for `..` |
-| `Kxattr` | `(qid, attr_name)` | `Inline(≤256 B)` or `Extent(attr_qid)` | Signet extended attributes (tags, capability labels, MIME) |
-| `Ksnap` | `(snap_id)` | `TreeRoot(pblk, hash64, height)` | O(1) CoW snapshot root |
+| `Kent` (`1`) | `(0, name)` | `(qid, size, data_blk, fnv1a_hash)` | Implemented — file entry + checksummed CoW data block pointer |
+| `Kxattr` (`3`) | `(qid, attr_name)` | Inline `val[<=48 B]` | Implemented — Signet extended attributes (`xattr-set`, `xattr-get`) |
+| `Ksnap` (`4`) | `(snap_name)` | `(root_blk, gen)` | Implemented — O(1) CoW snapshot (`snap`, `snap-ls`, `snap-cat`, `snap-rollback`) |
+| `Kdat` / `Kup` | `(qid, block_off)` | Multi-block extents / parent links | Planned — hierarchical directories & multi-block files (> 1 KiB) |
 
 ---
 
@@ -119,23 +118,25 @@ Every persistent filesystem state in `vfsd.elf` lives in a single **CoW B-tree**
 ```text
 Signet/
 ├── docs/
-│   ├── ARCHITECTURE.md      # System design & diagrams
+│   ├── ARCHITECTURE.md      # System design, Mermaid diagrams & storage model
 │   └── SYSCALLS.md          # 8-op IPC, sring, and .signet.caps spec
 ├── lib/
-│   ├── sel4/                # Pure-Landin aarch64 seL4 syscalls & object wrappers
-│   ├── signet/              # 8-op protocol, console/VFS clients, sring, flat mount table
-│   └── elf/                 # Pure-Landin ELF64, PT_SIGNET_CAPS & USTAR tar parsers
+│   ├── sel4/sel4.ldn        # Pure-Landin aarch64 seL4 syscalls & object wrappers
+│   ├── ipc/ipc.ldn          # Capability protocol opcodes, .signet.caps ABI & console helpers
+│   ├── tar/tar.ldn          # Pure-Landin USTAR tar initrd parser
+│   └── sring/sring.ldn      # Lock-free shared-memory ring buffer primitives
 ├── src/
-│   ├── root/                # Minimal init + allocators + tar/ELF loader + procmgr + reap
+│   ├── root/main.ldn        # Minimal TCB: boot, USTAR/ELF64 W^X loader, slabs & non-blocking procmgr
 │   ├── drivers/
-│   │   ├── uartd/           # Isolated PL011 driver ELF + .signet.caps
-│   │   ├── blkd/            # Isolated virtio-blk driver ELF + .signet.caps
-│   │   └── ninepd/          # Isolated virtio-9p driver ELF + .signet.caps
+│   │   ├── uartd/           # Isolated PL011 IRQ-33 + sring driver ELF + .signet.caps
+│   │   ├── blkd/            # Isolated virtio-blk MMIO v2 + DMA driver ELF + .signet.caps
+│   │   └── ninepd/          # Isolated virtio-9p (9P2000.L /host) driver ELF + .signet.caps
 │   ├── services/
-│   │   └── vfsd/            # Isolated gefs-style CoW B-tree + Kxattr VFS ELF + .signet.caps
+│   │   └── vfsd/            # Isolated gefs CoW B-tree + Kxattr + Ksnap + GC ELF + .signet.caps
 │   └── apps/
-│       ├── shell/           # Isolated interactive shell ELF + .signet.caps
-│       ├── edit/            # Isolated terminal editor ELF + .signet.caps
-│       └── hello/           # Minimal test app ELF + .signet.caps
+│       ├── shell.ldn        # Isolated interactive shell (bg jobs, caps, gefs, host) + .signet.caps
+│       ├── edit.ldn         # Isolated terminal editor + .signet.caps
+│       └── hello.ldn        # Minimal test app + .signet.caps
+├── LANDIN_FEEDBACK.md       # Compiler/toolchain ergonomics notes for Landin/refine
 └── third_party/             # seL4, seL4_tools, util_libs
 ```
