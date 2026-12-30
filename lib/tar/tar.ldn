@@ -1,0 +1,80 @@
+--  Signet Shared Library: Pure-Landin USTAR tar Archive Reader.
+--
+--  Reads in-memory POSIX.1-1988 USTAR tar archives (512-byte header blocks
+--  followed by 512-byte padded file payloads), used by Signet's root task to
+--  locate userland ELF64 images inside the embedded `initrd.tar`.
+import signet/lib/sel4
+
+-- USTAR 512-byte header field geometry
+tar_block_size: u64 = 512
+tar_name_max_len: usize = 100
+tar_size_offset: u64 = 124
+tar_size_len: u64 = 12
+
+-- ASCII constants for octal field parsing
+ascii_space: u8 = 32
+ascii_zero: u8 = 48
+ascii_seven: u8 = 55
+
+-- Parse an ASCII octal integer field of up to `max_len` bytes (skipping
+-- leading NUL/space padding and stopping at the first trailing NUL/space).
+parse_octal: (ptr_addr: u64, max_len: u64) -> (val: u64) =
+    val = 0
+    mut i: u64 = 0
+    while i < max_len do
+        ch := sel4.read_u8(ptr_addr + i)
+        if ch == u8(0) or ch == ascii_space then
+            if val > 0 then
+                return
+            end if
+        else
+            if ch >= ascii_zero and ch <= ascii_seven then
+                val = (val * 8) + u64(ch - ascii_zero)
+            end if
+        end if
+        i = i + 1
+    end while
+end parse_octal
+
+-- Return true iff the NUL-terminated 100-byte USTAR name field at `hdr_name`
+-- matches `target` exactly.
+name_matches: (hdr_name: u64, target: []u8) -> (ok: bool) =
+    tlen := lenof target
+    if tlen >= tar_name_max_len then
+        ok = false
+        return
+    end if
+    mut i: usize = 0
+    while i < tlen do
+        if sel4.read_u8(hdr_name + u64(i)) <> target[i] then
+            ok = false
+            return
+        end if
+        i = i + 1
+    end while
+    ok = sel4.read_u8(hdr_name + u64(tlen)) == u8(0)
+end name_matches
+
+--- Locate `target_name` inside the in-memory USTAR archive spanning
+--- `[tar_base, tar_end)`.
+---
+--- Returns the virtual address of the entry's first payload byte, or `0` if
+--- no matching entry exists before the end-of-archive zero block or `tar_end`.
+public find: (tar_base: u64, tar_end: u64, target_name: []u8) -> (file_addr: u64) =
+    file_addr = 0
+    mut cur := tar_base
+    while (cur + tar_block_size) <= tar_end do
+        -- End-of-archive marker: empty 512-byte header block (name[0] == 0).
+        if sel4.read_u8(cur) == u8(0) then
+            return
+        end if
+        fsize := parse_octal(cur + tar_size_offset, tar_size_len)
+        data_ptr := cur + tar_block_size
+        if name_matches(cur, target_name) then
+            file_addr = data_ptr
+            return
+        end if
+        blocks := (fsize + (tar_block_size - 1)) / tar_block_size
+        cur = data_ptr + (blocks * tar_block_size)
+    end while
+end find

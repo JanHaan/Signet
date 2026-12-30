@@ -1,12 +1,19 @@
--- Declarative Signet Capability Manifest (.signet.caps) for hello.elf
--- Header (16 bytes):
---   magic   = 0x434E4753 ("SGNC")
---   version = 1
---   count   = 2
---   flags   = 0
--- Entries (16 bytes each: cslot, cap_id, rights, pad):
---   Entry 0: slot 1 = CONSOLE (cap_id=1), rights=RW (3)
---   Entry 1: slot 2 = DONE    (cap_id=3), rights=WO (2)
+--  Signet Capability Manifest (`.signet.caps`) for `hello.elf`.
+--
+--  Compiled into an ELF64 `PT_SIGNET_CAPS` (`0x6553474E`) segment read by
+--  `procmgr` (`spawn_elf_manifest`) at process creation time.
+--
+--  Binary Layout (little-endian `u32` words):
+--    Header (4 words / 16 bytes):
+--      [0] magic   = 0x434E4753 ("SGNC")
+--      [1] version = 1
+--      [2] count   = 2
+--      [3] flags   = 0
+--    Entries (4 words / 16 bytes each: cslot, cap_id, rights, pad):
+--      Entry 0: slot 1 = CONSOLE (cap_id=1), rights=RW (3)
+--      Entry 1: slot 2 = DONE    (cap_id=3), rights=WO (2)
+
+--- Declarative `.signet.caps` table embedded into `hello.elf`.
 link(symbol: "signet_caps_manifest")
 public signet_caps_manifest: [12]u32 = [
     0x434E4753, 1, 2, 0,
@@ -14,6 +21,7 @@ public signet_caps_manifest: [12]u32 = [
     2, 3, 2, 0
 ]
 
+--- Unused freestanding Landin entry stub required when compiling this manifest unit.
 public main: () -> (code: i32) =
     code = 0
 end main

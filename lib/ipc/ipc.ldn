@@ -1,0 +1,275 @@
+--  Signet Shared Library: 8-op Capability Protocol, `.signet.caps` ABI & Console Helpers.
+--
+--  Defines the wire-level constants of Signet's unified capability protocol
+--  (`docs/SYSCALLS.md`), `procmgr` extensions, ELF64 `.signet.caps` manifest
+--  identifiers, raw buffer comparison helpers, and client wrappers for any
+--  console capability speaking `op_read` / `op_write`.
+--
+--  IPC Framing Contract (`seL4_Call` on target capability):
+--    Request:  `mr0` = opcode, `mr1..mr3` = scalar args,
+--              `ipc_buf + payload_offset` (`msg[4..]`) = inline byte payload (<= 896 B).
+--    Reply:    `mr0` = status (`status_ok` = 0), `mr1..mr3` = scalar returns,
+--              `ipc_buf + payload_offset` (`msg[4..]`) = inline return bytes.
+import signet/lib/sel4
+
+-- ============================================================================
+-- 8-Operation Capability Protocol Opcodes (docs/SYSCALLS.md)
+-- ============================================================================
+
+--- Resolve a path component relative to a directory capability.
+public op_walk: u64 = 1
+
+--- Open a resolved node into a read/write stream capability.
+public op_open: u64 = 2
+
+--- Read bytes from a console, VFS file, or block device (`mr1` = offset/name_len, `mr2` = max_len).
+public op_read: u64 = 3
+
+--- Write bytes to a console, VFS file, or block device (`mr1` = offset/name_len, `mr2` = len).
+public op_write: u64 = 4
+
+--- Query object kind, size, and effective rights metadata.
+public op_stat: u64 = 5
+
+--- List entries in a directory/VFS namespace into the inline reply payload.
+public op_list: u64 = 6
+
+--- Create a new node in a directory capability.
+public op_create: u64 = 7
+
+--- Release a stream or handle capability.
+public op_close: u64 = 8
+
+-- ============================================================================
+-- procmgr Extension Opcodes & Built-In App IDs
+-- ============================================================================
+
+--- Spawn an initrd ELF64 binary (`mr1` = app_id, `mr2` = VFS rights policy mask).
+public op_spawn: u64 = 16
+
+--- Wait for a spawned child process to exit.
+public op_wait: u64 = 17
+
+--- Query live `procmgr` spawn counts and frame/CSlot reclamation telemetry.
+public op_ps: u64 = 18
+
+--- Well-known `procmgr` app ID for `hello.elf`.
+public app_id_hello: u64 = 1
+
+--- Well-known `procmgr` app ID for `edit.elf`.
+public app_id_edit: u64 = 2
+
+-- ============================================================================
+-- Protocol Status Codes (reply `mr0`)
+-- ============================================================================
+
+--- Request succeeded.
+public status_ok: u64 = 0
+
+--- Unknown opcode, invalid arguments, or table full.
+public status_invalid_op: u64 = 1
+
+--- Requested file or resource does not exist.
+public status_not_found: u64 = 2
+
+--- Capability badge lacks the required right (e.g. write on an RO VFS cap).
+public status_perm_denied: u64 = 3
+
+--- Non-blocking read has no data ready yet (e.g. empty UART RX FIFO).
+public status_would_block: u64 = 4
+
+--- Underlying hardware or device I/O error.
+public status_io_err: u64 = 5
+
+-- ============================================================================
+-- IPC Payload Framing Constants
+-- ============================================================================
+
+--- Byte offset of `IPCBuffer.msg[4]` where Signet inline byte payloads begin.
+public payload_offset: u64 = 40
+
+--- Maximum inline byte payload per IPC message (`112 * 8 = 896` bytes; fits
+--- before `IPCBuffer.caps_or_badges` at offset 976).
+public max_inline_bytes: u64 = 896
+
+-- ============================================================================
+-- ELF64 & `.signet.caps` Declarative Manifest Constants
+-- ============================================================================
+
+--- Standard ELF64 loadable segment program header type (`PT_LOAD`).
+public pt_load: u64 = 1
+
+--- Signet custom ELF64 program header type (`PT_SIGNET_CAPS`, ASCII `"eSGN"`).
+public pt_signet_caps: u64 = 0x6553474E
+
+--- `.signet.caps` header magic word (little-endian `"SGNC"`).
+public signet_caps_magic: u64 = 0x434E4753
+
+--- Supported `.signet.caps` manifest schema version.
+public manifest_version: u64 = 1
+
+--- `.signet.caps` capability ID for the PL011 console (`uartd`).
+public cap_id_console: u64 = 1
+
+--- `.signet.caps` capability ID for the persistent VFS (`vfsd`).
+public cap_id_vfs: u64 = 2
+
+--- `.signet.caps` capability ID for the child completion notification endpoint.
+public cap_id_done: u64 = 3
+
+--- `.signet.caps` capability ID for `procmgr` (dynamic spawner & status).
+public cap_id_procmgr: u64 = 4
+
+--- `.signet.caps` capability ID for the virtio-blk driver (`blkd`).
+public cap_id_blk: u64 = 5
+
+--- Signet VFS/manifest right bitmask: read-only (`0b01`).
+public cap_right_ro: u64 = 1
+
+--- Signet VFS/manifest right bitmask: write-only (`0b10`).
+public cap_right_wo: u64 = 2
+
+--- Signet VFS/manifest right bitmask: read-write (`0b11`).
+public cap_right_rw: u64 = 3
+
+-- ASCII control/printable bounds for `read_line`
+ascii_bs: u8 = 8
+ascii_lf: u8 = 10
+ascii_cr: u8 = 13
+ascii_space: u8 = 32
+ascii_del: u8 = 127
+
+-- ============================================================================
+-- Framing & Buffer Utilities
+-- ============================================================================
+
+--- Compute the `seL4_MessageInfo` word length (`4` header MRs + ceiling of
+--- `byte_len / 8` payload words) for an IPC message carrying `byte_len` inline bytes.
+public inline_msg_len: (byte_len: u64) -> (words: u64) =
+    words = 4 + ((byte_len + 7) / 8)
+end inline_msg_len
+
+--- Return true iff the byte ranges `[a, a + a_len)` and `[b, b + b_len)` have
+--- identical length and byte contents.
+public mem_eq: (a: u64, a_len: u64, b: u64, b_len: u64) -> (eq: bool) =
+    if a_len <> b_len then
+        eq = false
+        return
+    end if
+    mut i: u64 = 0
+    while i < a_len do
+        if sel4.read_u8(a + i) <> sel4.read_u8(b + i) then
+            eq = false
+            return
+        end if
+        i = i + 1
+    end while
+    eq = true
+end mem_eq
+
+--- Return true iff the raw memory range `[buf, buf + buf_len)` starts with `prefix`.
+public buf_starts_with: (buf: u64, buf_len: u64, prefix: []u8) -> (ok: bool) =
+    plen := u64(lenof prefix)
+    if buf_len < plen then
+        ok = false
+        return
+    end if
+    mut i: usize = 0
+    while i < lenof prefix do
+        if sel4.read_u8(buf + u64(i)) <> prefix[i] then
+            ok = false
+            return
+        end if
+        i = i + 1
+    end while
+    ok = true
+end buf_starts_with
+
+-- ============================================================================
+-- Console Client Helpers (over any `console_cap` speaking `op_read` / `op_write`)
+-- ============================================================================
+
+--- Write byte slice `s` (clamped to `max_inline_bytes`) to `console_cap` via `op_write`.
+--- Overwrites `ipc_buf + payload_offset` and `ipc_buf + sel4.ipc_scratch_offset`.
+public console_write: (ipc_buf: u64, console_cap: u64, s: []u8) -> none =
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    payload := ipc_buf + payload_offset
+    mut n := u64(lenof s)
+    if n > max_inline_bytes then
+        n = max_inline_bytes
+    end if
+    mut i: u64 = 0
+    while i < n do
+        sel4.write_u8(payload + i, s[usize(i)])
+        i = i + 1
+    end while
+    tag := sel4.msg_info_new(0, 0, 0, inline_msg_len(n))
+    sel4.syscall_raw(sel4.sys_call, console_cap, tag, op_write, 0, n, 0, scratch)
+end console_write
+
+--- Write `n` raw bytes from `buf_addr` (clamped to `max_inline_bytes`) to `console_cap`.
+--- Invariant: `[buf_addr, buf_addr + n)` must not overlap `ipc_buf + payload_offset`.
+public console_write_buf: (ipc_buf: u64, console_cap: u64, buf_addr: u64, n: u64) -> none =
+    if n == 0 then
+        return
+    end if
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    payload := ipc_buf + payload_offset
+    mut count := n
+    if count > max_inline_bytes then
+        count = max_inline_bytes
+    end if
+    mut i: u64 = 0
+    while i < count do
+        sel4.write_u8(payload + i, sel4.read_u8(buf_addr + i))
+        i = i + 1
+    end while
+    tag := sel4.msg_info_new(0, 0, 0, inline_msg_len(count))
+    sel4.syscall_raw(sel4.sys_call, console_cap, tag, op_write, 0, count, 0, scratch)
+end console_write_buf
+
+--- Poll `console_cap` with 1-byte `op_read` calls until a character is available
+--- (retrying on `status_would_block`) and return the received byte.
+public console_getc: (ipc_buf: u64, console_cap: u64) -> (ch: u8) =
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    payload := ipc_buf + payload_offset
+    tag := sel4.msg_info_new(0, 0, 0, 3)
+    mut got := false
+    ch = 0
+    while not got do
+        sel4.syscall_raw(sel4.sys_call, console_cap, tag, op_read, 0, 1, 0, scratch)
+        st := sel4.read_u64(scratch + 16)
+        n := sel4.read_u64(scratch + 24)
+        if st == status_ok and n > 0 then
+            ch = sel4.read_u8(payload)
+            got = true
+        end if
+    end while
+end console_getc
+
+--- Read an interactive line of up to `max_len` printable ASCII characters into `dst`,
+--- echoing typed bytes and handling CR/LF termination and BS/DEL editing.
+--- Returns the number of characters stored in `dst` (excluding the terminating newline).
+--- Invariant: `[dst, dst + max_len)` must not overlap `ipc_buf + payload_offset`.
+public read_line: (ipc_buf: u64, console_cap: u64, dst: u64, max_len: u64) -> (line_len: u64) =
+    line_len = 0
+    mut done := false
+    while not done do
+        ch := console_getc(ipc_buf, console_cap)
+        if ch == ascii_cr or ch == ascii_lf then
+            console_write(ipc_buf, console_cap, "\n")
+            done = true
+        else
+            if (ch == ascii_del or ch == ascii_bs) and line_len > 0 then
+                line_len = line_len - 1
+                console_write(ipc_buf, console_cap, "\x08 \x08")
+            else
+                if ch >= ascii_space and ch < ascii_del and line_len < max_len then
+                    sel4.write_u8(dst + line_len, ch)
+                    line_len = line_len + 1
+                    console_write_buf(ipc_buf, console_cap, dst + line_len - 1, 1)
+                end if
+            end if
+        end if
+    end while
+end read_line

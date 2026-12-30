@@ -1,0 +1,339 @@
+--  Signet Userland Binary: Interactive Shell (`shell.elf`).
+--
+--  Runs in its own isolated seL4 VSpace and attenuated CSpace populated solely
+--  from `shell_caps.ldn` (`.signet.caps`). Speaks Signet's 8-op capability
+--  protocol to `uartd`, `vfsd`, `procmgr`, and `blkd`.
+--
+--  CSpace Layout (declared in `shell_caps.ldn` -> `.signet.caps`):
+--    slot 1 = CONSOLE (`uartd`, RW)
+--    slot 2 = VFS     (`vfsd`, RW badge = 3)
+--    slot 3 = VFS     (`vfsd`, RO badge = 1 — used by `ro-write` attenuation test)
+--    slot 4 = PROCMGR (root task spawner / `op_ps` / reclamation)
+--    slot 5 = BLK     (`blkd` virtio-blk sector I/O)
+--
+--  Private Scratch Layout inside the 4 KiB IPC Page (`ipc_buf`):
+--    +0x000..+0x7FF  seL4 IPC buffer (inline payload at `+40`)
+--    +0x800..+0x82F  `syscall_raw` register spill scratchpad
+--    +0xA00..+0xBFF  staging buffer for printing IPC replies without aliasing payload
+--    +0xC00..+0xCFF  interactive command-line input buffer (up to 120 bytes)
+--    +0xD00..+0xDFF  temporary path buffer (e.g. `"proc/caps"`)
+import signet/lib/sel4
+import signet/lib/ipc
+
+-- CSlots minted by procmgr from `shell_caps.ldn`
+cap_console: u64 = 1
+cap_vfs_rw: u64 = 2
+cap_vfs_ro: u64 = 3
+cap_procmgr: u64 = 4
+cap_blk: u64 = 5
+
+-- Per-process buffer offsets inside the 4 KiB IPC page
+off_reply_tmp: u64 = 0xA00
+off_line_buf: u64 = 0xC00
+off_path_buf: u64 = 0xD00
+
+-- Shell limits & block geometry
+max_line_len: u64 = 120
+max_reply_copy: u64 = 512
+blk_sector_size: u64 = 512
+
+-- ASCII parsing helpers
+ascii_lf: u8 = 10
+ascii_space: u8 = 32
+ascii_zero: u8 = 48
+ascii_nine: u8 = 57
+
+-- Copy up to `max_reply_copy` bytes from `ipc_buf + ipc.payload_offset` into
+-- `off_reply_tmp` and print them to `cap_console`. Staging is required because
+-- `console_write_buf` overwrites `ipc_buf + ipc.payload_offset`.
+print_ipc_payload: (ipc_buf: u64, n: u64) -> none =
+    payload := ipc_buf + ipc.payload_offset
+    tmp := ipc_buf + off_reply_tmp
+    mut k: u64 = 0
+    while k < n and k < max_reply_copy do
+        sel4.write_u8(tmp + k, sel4.read_u8(payload + k))
+        k = k + 1
+    end while
+    ipc.console_write_buf(ipc_buf, cap_console, tmp, k)
+end print_ipc_payload
+
+-- Read a file by name over `vfs_cap` (`op_read`) and print its contents.
+shell_cat: (ipc_buf: u64, vfs_cap: u64, name_addr: u64, name_len: u64) -> none =
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    payload := ipc_buf + ipc.payload_offset
+    mut i: u64 = 0
+    while i < name_len do
+        sel4.write_u8(payload + i, sel4.read_u8(name_addr + i))
+        i = i + 1
+    end while
+    tag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(name_len))
+    sel4.syscall_raw(sel4.sys_call, vfs_cap, tag, ipc.op_read, name_len, 0, 0, scratch)
+    st := sel4.read_u64(scratch + 16)
+    n := sel4.read_u64(scratch + 24)
+    if st == ipc.status_ok then
+        print_ipc_payload(ipc_buf, n)
+    else
+        ipc.console_write(ipc_buf, cap_console, "not found\n")
+    end if
+end shell_cat
+
+-- Parse `<file> <text>` and send `op_write` on `vfs_cap` (appending a trailing LF).
+-- Used by both `write` (`cap_vfs_rw`) and `ro-write` (`cap_vfs_ro`).
+shell_write_cmd: (ipc_buf: u64, vfs_cap: u64, args_addr: u64, args_len: u64) -> none =
+    mut sp: u64 = 0
+    while sp < args_len and sel4.read_u8(args_addr + sp) <> ascii_space do
+        sp = sp + 1
+    end while
+    if sp == 0 or sp >= args_len then
+        ipc.console_write(ipc_buf, cap_console, "usage: write <file> <text>\n")
+        return
+    end if
+    name_len := sp
+    data_start := sp + 1
+    data_len := (args_len - data_start) + 1
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    payload := ipc_buf + ipc.payload_offset
+    mut i: u64 = 0
+    while i < name_len do
+        sel4.write_u8(payload + i, sel4.read_u8(args_addr + i))
+        i = i + 1
+    end while
+    mut j: u64 = 0
+    while (data_start + j) < args_len do
+        sel4.write_u8(payload + name_len + j, sel4.read_u8(args_addr + data_start + j))
+        j = j + 1
+    end while
+    sel4.write_u8(payload + name_len + j, ascii_lf)
+    total := name_len + data_len
+    tag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(total))
+    sel4.syscall_raw(sel4.sys_call, vfs_cap, tag, ipc.op_write, name_len, data_len, 0, scratch)
+    st := sel4.read_u64(scratch + 16)
+    if st == ipc.status_ok then
+        ipc.console_write(ipc_buf, cap_console, "ok\n")
+    else
+        if st == ipc.status_perm_denied then
+            ipc.console_write(ipc_buf, cap_console, "ERR_PERM_DENIED (read-only capability!)\n")
+        else
+            ipc.console_write(ipc_buf, cap_console, "write error\n")
+        end if
+    end if
+end shell_write_cmd
+
+-- Parse `[--ro|--rw] <hello|edit>` and request synchronous spawn via `cap_procmgr`.
+shell_run_cmd: (ipc_buf: u64, args_addr: u64, args_len: u64) -> none =
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    mut app_id: u64 = 0
+    mut vfs_policy: u64 = ipc.cap_right_rw
+    if ipc.buf_starts_with(args_addr, args_len, "hello") then
+        app_id = ipc.app_id_hello
+    end if
+    if ipc.buf_starts_with(args_addr, args_len, "edit") then
+        app_id = ipc.app_id_edit
+        vfs_policy = ipc.cap_right_rw
+    end if
+    if ipc.buf_starts_with(args_addr, args_len, "--ro edit") then
+        app_id = ipc.app_id_edit
+        vfs_policy = ipc.cap_right_ro
+    end if
+    if ipc.buf_starts_with(args_addr, args_len, "--rw edit") then
+        app_id = ipc.app_id_edit
+        vfs_policy = ipc.cap_right_rw
+    end if
+    if ipc.buf_starts_with(args_addr, args_len, "--ro hello") then
+        app_id = ipc.app_id_hello
+        vfs_policy = ipc.cap_right_ro
+    end if
+    if ipc.buf_starts_with(args_addr, args_len, "--rw hello") then
+        app_id = ipc.app_id_hello
+        vfs_policy = ipc.cap_right_rw
+    end if
+    if app_id <> 0 then
+        tag := sel4.msg_info_new(0, 0, 0, 3)
+        sel4.syscall_raw(sel4.sys_call, cap_procmgr, tag, ipc.op_spawn, app_id, vfs_policy, 0, scratch)
+        st := sel4.read_u64(scratch + 16)
+        if st <> ipc.status_ok then
+            ipc.console_write(ipc_buf, cap_console, "spawn failed\n")
+        end if
+    else
+        ipc.console_write(ipc_buf, cap_console, "usage: run [--ro|--rw] <hello|edit>\n")
+    end if
+end shell_run_cmd
+
+-- Read a 512-byte sector from `cap_blk` and print its NUL-terminated ASCII prefix.
+shell_blk_read: (ipc_buf: u64, args_addr: u64, args_len: u64) -> none =
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    payload := ipc_buf + ipc.payload_offset
+    mut sec: u64 = 0
+    mut si: u64 = 0
+    while si < args_len do
+        c := sel4.read_u8(args_addr + si)
+        if c >= ascii_zero and c <= ascii_nine then
+            sec = (sec * 10) + u64(c - ascii_zero)
+        end if
+        si = si + 1
+    end while
+    tag := sel4.msg_info_new(0, 0, 0, 3)
+    sel4.syscall_raw(sel4.sys_call, cap_blk, tag, ipc.op_read, sec, blk_sector_size, 0, scratch)
+    bst := sel4.read_u64(scratch + 16)
+    if bst == ipc.status_ok then
+        tmp := ipc_buf + off_reply_tmp
+        mut k: u64 = 0
+        while k < blk_sector_size and sel4.read_u8(payload + k) <> u8(0) do
+            sel4.write_u8(tmp + k, sel4.read_u8(payload + k))
+            k = k + 1
+        end while
+        ipc.console_write_buf(ipc_buf, cap_console, tmp, k)
+        ipc.console_write(ipc_buf, cap_console, "\n")
+    else
+        ipc.console_write(ipc_buf, cap_console, "blk-read error\n")
+    end if
+end shell_blk_read
+
+-- Write `<text>` (zero-padded by `blkd` to 512 bytes) to persistent disk sector `<sec>`.
+shell_blk_write: (ipc_buf: u64, args_addr: u64, args_len: u64) -> none =
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    payload := ipc_buf + ipc.payload_offset
+    mut sec: u64 = 0
+    mut si: u64 = 0
+    while si < args_len and sel4.read_u8(args_addr + si) <> ascii_space do
+        c := sel4.read_u8(args_addr + si)
+        if c >= ascii_zero and c <= ascii_nine then
+            sec = (sec * 10) + u64(c - ascii_zero)
+        end if
+        si = si + 1
+    end while
+    if si + 1 < args_len then
+        txt_start := si + 1
+        txt_len := args_len - txt_start
+        mut k: u64 = 0
+        while k < txt_len and k < (blk_sector_size - 1) do
+            sel4.write_u8(payload + k, sel4.read_u8(args_addr + txt_start + k))
+            k = k + 1
+        end while
+        tag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(k))
+        sel4.syscall_raw(sel4.sys_call, cap_blk, tag, ipc.op_write, sec, k, 0, scratch)
+        bst := sel4.read_u64(scratch + 16)
+        if bst == ipc.status_ok then
+            ipc.console_write(ipc_buf, cap_console, "blk-write ok (persisted to disk)\n")
+        else
+            ipc.console_write(ipc_buf, cap_console, "blk-write error\n")
+        end if
+    else
+        ipc.console_write(ipc_buf, cap_console, "usage: blk-write <sec> <text>\n")
+    end if
+end shell_blk_write
+
+-- Dispatch a non-empty shell command line.
+dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+
+    if ipc.buf_starts_with(line_buf, line_len, "help") then
+        ipc.console_write(ipc_buf, cap_console, "  ls                    list VFS files\n")
+        ipc.console_write(ipc_buf, cap_console, "  cat <file>            read file via vfsd\n")
+        ipc.console_write(ipc_buf, cap_console, "  write <f> <txt>       write via RW cap (slot 2)\n")
+        ipc.console_write(ipc_buf, cap_console, "  ro-write <f> <txt>    attempt write via RO cap (slot 3)\n")
+        ipc.console_write(ipc_buf, cap_console, "  caps                  inspect /proc/caps\n")
+        ipc.console_write(ipc_buf, cap_console, "  ps                    live procmgr status & reclaimed frames\n")
+        ipc.console_write(ipc_buf, cap_console, "  run [--ro|--rw] <app> spawn hello or edit from USTAR initrd\n")
+        ipc.console_write(ipc_buf, cap_console, "  blk-read <sec>        read persistent sector via blkd\n")
+        ipc.console_write(ipc_buf, cap_console, "  blk-write <sec> <txt> write persistent sector via blkd\n")
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "ls") then
+        tag := sel4.msg_info_new(0, 0, 0, 2)
+        sel4.syscall_raw(sel4.sys_call, cap_vfs_rw, tag, ipc.op_list, 0, 0, 0, scratch)
+        if sel4.read_u64(scratch + 16) == ipc.status_ok then
+            print_ipc_payload(ipc_buf, sel4.read_u64(scratch + 24))
+        end if
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "ps") then
+        tag := sel4.msg_info_new(0, 0, 0, 2)
+        sel4.syscall_raw(sel4.sys_call, cap_procmgr, tag, ipc.op_ps, 0, 0, 0, scratch)
+        if sel4.read_u64(scratch + 16) == ipc.status_ok then
+            print_ipc_payload(ipc_buf, sel4.read_u64(scratch + 24))
+        end if
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "caps") then
+        tmp := ipc_buf + off_path_buf
+        p: []u8 = "proc/caps"
+        mut k: usize = 0
+        while k < lenof p do
+            sel4.write_u8(tmp + u64(k), p[k])
+            k = k + 1
+        end while
+        shell_cat(ipc_buf, cap_vfs_rw, tmp, u64(lenof p))
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "cat ") then
+        shell_cat(ipc_buf, cap_vfs_rw, line_buf + 4, line_len - 4)
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "write ") then
+        shell_write_cmd(ipc_buf, cap_vfs_rw, line_buf + 6, line_len - 6)
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "ro-write ") then
+        shell_write_cmd(ipc_buf, cap_vfs_ro, line_buf + 9, line_len - 9)
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "run ") then
+        shell_run_cmd(ipc_buf, line_buf + 4, line_len - 4)
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "blk-read ") then
+        shell_blk_read(ipc_buf, line_buf + 9, line_len - 9)
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "blk-write ") then
+        shell_blk_write(ipc_buf, line_buf + 10, line_len - 10)
+        return
+    end if
+
+    ipc.console_write(ipc_buf, cap_console, "unknown command (try 'help')\n")
+end dispatch_command
+
+--- Naked ELF64 entry stub (`_start`).
+--- Receives `ipc_buf` in `x0`, calls `app_main`, and halts if it returns.
+link(symbol: "_start")
+public extern(naked) user_start: () -> none =
+    assembler.block("""
+        bl app_main
+    1:
+        wfi
+        b 1b
+    """)
+end user_start
+
+--- Interactive shell REPL entry point.
+link(symbol: "app_main")
+public app_main: (ipc_buf: u64) -> none =
+    ipc.console_write(ipc_buf, cap_console, "\n========================================\n")
+    ipc.console_write(ipc_buf, cap_console, "  Signet Shell (isolated shell.elf)\n")
+    ipc.console_write(ipc_buf, cap_console, "  Commands: help, ls, cat, write, ro-write, caps, ps, run, blk-read, blk-write\n")
+    ipc.console_write(ipc_buf, cap_console, "========================================\n")
+
+    line_buf := ipc_buf + off_line_buf
+    while true do
+        ipc.console_write(ipc_buf, cap_console, "signet> ")
+        line_len := ipc.read_line(ipc_buf, cap_console, line_buf, max_line_len)
+        if line_len > 0 then
+            dispatch_command(ipc_buf, line_buf, line_len)
+        end if
+    end while
+end app_main
+
+--- Unused freestanding Landin entry stub required by the compiler's executable target.
+public main: () -> (code: i32) =
+    code = 0
+end main

@@ -1,0 +1,556 @@
+--  Signet Shared Library: Pure-Landin seL4 aarch64 ABI & Syscall Bindings.
+--
+--  Provides freestanding, zero-dependency bindings to the seL4 aarch64
+--  (non-MCS) microkernel ABI: syscall numbers, kernel object invocation
+--  labels, object type tags and size exponents, initial root-task CSlots,
+--  capability rights and ARMv8 VM attributes, error codes, raw volatile
+--  memory/MMIO primitives, debug console output, IPC buffer helpers, and
+--  typed kernel object invocation wrappers.
+--
+--  IPC Page Layout Convention (4 KiB page passed as `ipc_buf`):
+--    +0x000..+0x7FF  seL4_IPCBuffer (`msg[0..119]` at +8, `caps_or_badges` at +976)
+--    +0x800..+0x82F  48-byte syscall register spill scratchpad (`x0..x5`)
+--    +0x900..+0xFFF  Available for per-thread private state / small scratch buffers
+--
+--  Caller Invariants:
+--    - `ipc_buf` must be the mapped virtual address of the calling thread's
+--      configured seL4 IPC buffer page (4 KiB aligned, RW mapped).
+--    - Every wrapper returning `err: u64` returns `no_error` (0) on success or
+--      an `seL4_Error` code decoded from the reply message tag's label field.
+
+-- ============================================================================
+-- Syscall Numbers (seL4 aarch64 non-MCS)
+-- ============================================================================
+
+--- Synchronous send followed by reply wait (`seL4_Call`).
+public sys_call: i64 = -1
+
+--- Atomically reply to the previous caller and wait for the next message (`seL4_ReplyRecv`).
+public sys_reply_recv: i64 = -2
+
+--- Synchronous send without waiting for a reply (`seL4_Send`).
+public sys_send: i64 = -3
+
+--- Block until a message arrives on an endpoint or notification (`seL4_Recv`).
+public sys_recv: i64 = -5
+
+--- Kernel debug console single-byte output (`seL4_DebugPutChar`, debug builds only).
+public sys_debug_put_char: i64 = -9
+
+-- ============================================================================
+-- Kernel Object Invocation Labels (seL4 aarch64)
+-- ============================================================================
+
+--- Retype an untyped memory capability into one or more typed kernel objects.
+public inv_untyped_retype: u64 = 1
+
+--- Write general-purpose registers (and optionally resume) a target TCB.
+public inv_tcb_write_registers: u64 = 3
+
+--- Configure a TCB's fault endpoint, CSpace root, VSpace root, and IPC buffer.
+public inv_tcb_configure: u64 = 5
+
+--- Set a TCB's scheduling priority using an authority TCB capability.
+public inv_tcb_set_priority: u64 = 6
+
+--- Suspend execution of a target TCB.
+public inv_tcb_suspend: u64 = 11
+
+--- Resume execution of a suspended TCB.
+public inv_tcb_resume: u64 = 12
+
+--- Revoke all capabilities derived from a given CSlot.
+public inv_cnode_revoke: u64 = 17
+
+--- Delete the capability in a given CSlot (reclaiming the slot).
+public inv_cnode_delete: u64 = 18
+
+--- Copy a capability between CSlots without modifying its badge.
+public inv_cnode_copy: u64 = 20
+
+--- Copy a capability between CSlots while optionally attenuating rights and setting a badge.
+public inv_cnode_mint: u64 = 21
+
+--- Move the implicit reply capability from the last `Recv` into a CSlot.
+public inv_cnode_save_caller: u64 = 25
+
+--- Map a paging structure (L1/L2/L3 table) into an ARMv8 VSpace.
+public inv_arm_page_table_map: u64 = 38
+
+--- Map a 4 KiB frame capability into an ARMv8 VSpace at a virtual address.
+public inv_arm_page_map: u64 = 40
+
+--- Unmap a frame capability from its current VSpace mapping.
+public inv_arm_page_unmap: u64 = 41
+
+--- Clean D-cache to PoU and invalidate I-cache for an executable frame (`ARMPageUnify_Instruction`).
+public inv_arm_page_unify_instruction: u64 = 45
+
+--- Assign a hardware ASID from an ASID pool to an ARMv8 VSpace root.
+public inv_arm_asid_pool_assign: u64 = 48
+
+-- ============================================================================
+-- Kernel Object Types & Size Exponents (aarch64)
+-- ============================================================================
+
+--- Thread Control Block (`seL4_TCBObject`, size 2^11 = 2 KiB).
+public obj_tcb: u64 = 1
+
+--- Synchronous IPC endpoint (`seL4_EndpointObject`, size 2^4 = 16 B).
+public obj_endpoint: u64 = 2
+
+--- Asynchronous notification object (`seL4_NotificationObject`, size 2^5 = 32 B).
+public obj_notification: u64 = 3
+
+--- Capability table (`seL4_CapTableObject`, size 2^(radix + 5) bytes).
+public obj_cnode: u64 = 4
+
+--- ARMv8 top-level page table / VSpace root (`seL4_ARM_PageGlobalDirectoryObject`, 4 KiB).
+public obj_vspace: u64 = 6
+
+--- ARMv8 4 KiB small page frame (`seL4_ARM_SmallPageObject`, 4 KiB).
+public obj_small_page: u64 = 7
+
+--- ARMv8 intermediate/leaf page table (`seL4_ARM_PageTableObject`, 4 KiB).
+public obj_page_table: u64 = 9
+
+--- Size exponent (bits) for `obj_tcb` (2^11 = 2048 bytes).
+public obj_tcb_bits: u64 = 11
+
+--- Size exponent (bits) for `obj_endpoint` (2^4 = 16 bytes).
+public obj_endpoint_bits: u64 = 4
+
+--- Size exponent (bits) for 4 KiB frames, page tables, and VSpace roots.
+public obj_small_page_bits: u64 = 12
+
+--- Architectural small page size in bytes (4 KiB).
+public page_size: u64 = 4096
+
+--- Maximum scheduling priority on seL4 (root task initial priority).
+public max_priority: u64 = 255
+
+-- ============================================================================
+-- Initial Root-Task CSlots & Addressing Constants
+-- ============================================================================
+
+--- Root task's own TCB capability slot (`seL4_CapInitThreadTCB`).
+public cap_init_tcb: u64 = 1
+
+--- Root task's own CNode capability slot (`seL4_CapInitThreadCNode`).
+public cap_init_cnode: u64 = 2
+
+--- Root task's own VSpace root capability slot (`seL4_CapInitThreadVSpace`).
+public cap_init_vspace: u64 = 3
+
+--- Initial ASID pool capability slot (`seL4_CapInitThreadASIDPool`).
+public cap_init_asid_pool: u64 = 6
+
+--- Full word depth (64 bits) used when addressing slots in the root CSpace.
+public cspace_depth_root: u64 = 64
+
+-- ============================================================================
+-- seL4 Capability Rights, ARMv8 VM Attributes & Error Codes
+-- ============================================================================
+--  seL4_CapRights bitmask on aarch64:
+--    bit 0 (1) = Write, bit 1 (2) = Read, bit 2 (4) = Grant, bit 3 (8) = GrantReply.
+--  Note: Signet VFS badge rights (`ipc.cap_right_*`) use 1=RO, 2=WO, 3=RW and
+--  are distinct from seL4 capability/page rights.
+
+--- seL4 Write-only right (0b0001): send-only endpoints (e.g., DONE notifications).
+public rights_write: u64 = 1
+
+--- seL4 Read-only right (0b0010): receive-only server endpoints and RO/RX pages.
+public rights_read: u64 = 2
+
+--- seL4 Read + Write rights (0b0011): writable data pages; no Grant / GrantReply.
+public rights_rw: u64 = 3
+
+--- seL4 Write + GrantReply rights (0b1001): client RPC endpoints (can Call/Send, cannot Recv).
+public rights_call: u64 = 9
+
+--- All seL4 rights (Write | Read | Grant | GrantReply = 0b1111).
+public rights_all: u64 = 15
+
+--- ARMv8 Device-nGnRnE uncached + ExecuteNever (bit 2 = 4) VM attributes (MMIO and DMA).
+public vm_attr_device: u64 = 4
+
+--- ARMv8 Normal Write-Back Cacheable executable VM attributes (PageCacheable | ParityEnabled = 3).
+public vm_attr_default: u64 = 3
+
+--- ARMv8 Normal Write-Back Cacheable + ExecuteNever VM attributes (3 | 4 = 7, for R/RW data, stacks, IPC).
+public vm_attr_rw_xn: u64 = 7
+
+--- seL4 invocation succeeded (`seL4_NoError`).
+public no_error: u64 = 0
+
+--- Invocation failed due to an empty or wrong-type capability (`seL4_InvalidCapability`).
+public invalid_cap: u64 = 2
+
+--- Invocation failed because a CSpace or VSpace lookup missed (`seL4_FailedLookup`).
+public failed_lookup: u64 = 6
+
+-- ============================================================================
+-- IPC Buffer Layout Constants
+-- ============================================================================
+
+--- Byte offset of `seL4_IPCBuffer.msg[0]` from the start of the IPC buffer.
+public ipc_msg_offset: u64 = 8
+
+--- Byte offset of `seL4_IPCBuffer.caps_or_badges[0]` from the start of the IPC buffer.
+public ipc_caps_offset: u64 = 976
+
+--- Byte offset within the 4 KiB IPC page reserved for `syscall_raw`'s 48-byte spill buffer.
+public ipc_scratch_offset: u64 = 0x800
+
+-- ASCII helpers for debug formatting
+ascii_zero: u8 = 48
+ascii_hex_alpha_base: u8 = 87
+
+-- ============================================================================
+-- Low-Level Memory, MMIO & Debug Console Primitives
+-- ============================================================================
+
+--- Write a single byte to the seL4 kernel debug UART via `seL4_DebugPutChar`.
+public debug_put_char: (ch: u8) -> none =
+    assembler.block(
+        "svc #0",
+        in c: u64 at x0 = u64(ch),
+        in sys: i64 at x7 = sys_debug_put_char
+    )
+end debug_put_char
+
+--- Perform a raw volatile 64-bit load from virtual address `ptr_addr`.
+public read_u64: (ptr_addr: u64) -> (val: u64) =
+    val = assembler.block(
+        "ldr {res}, [{p}]",
+        out res: u64 at general,
+        in p: u64 at general = ptr_addr
+    )
+end read_u64
+
+--- Perform a raw volatile 64-bit store of `val` to virtual address `ptr_addr`.
+public write_u64: (ptr_addr: u64, val: u64) -> none =
+    assembler.block(
+        "str {v}, [{p}]",
+        in p: u64 at general = ptr_addr,
+        in v: u64 at general = val
+    )
+end write_u64
+
+--- Perform a raw volatile 32-bit load from `ptr_addr`, zero-extended to `u64`.
+public read_u32: (ptr_addr: u64) -> (val: u64) =
+    raw := assembler.block(
+        "ldr {res}, [{p}]",
+        out res: u32 at general,
+        in p: u64 at general = ptr_addr
+    )
+    val = u64(raw)
+end read_u32
+
+--- Perform a raw volatile 32-bit store of the low 32 bits of `val` to `ptr_addr`.
+public write_u32: (ptr_addr: u64, val: u64) -> none =
+    assembler.block(
+        "str {v}, [{p}]",
+        in p: u64 at general = ptr_addr,
+        in v: u32 at general = u32(val & 0xFFFFFFFF)
+    )
+end write_u32
+
+--- Perform a raw volatile 16-bit load from `ptr_addr`, zero-extended to `u64`.
+public read_u16: (ptr_addr: u64) -> (val: u64) =
+    raw := assembler.block(
+        "ldrh {res}, [{p}]",
+        out res: u32 at general,
+        in p: u64 at general = ptr_addr
+    )
+    val = u64(raw & 0xFFFF)
+end read_u16
+
+--- Perform a raw volatile 16-bit store of the low 16 bits of `val` to `ptr_addr`.
+public write_u16: (ptr_addr: u64, val: u64) -> none =
+    assembler.block(
+        "strh {v}, [{p}]",
+        in p: u64 at general = ptr_addr,
+        in v: u32 at general = u32(val & 0xFFFF)
+    )
+end write_u16
+
+--- Perform a raw volatile 8-bit load from `ptr_addr`.
+public read_u8: (ptr_addr: u64) -> (val: u8) =
+    raw := assembler.block(
+        "ldrb {res}, [{p}]",
+        out res: u32 at general,
+        in p: u64 at general = ptr_addr
+    )
+    val = u8(raw & 0xFF)
+end read_u8
+
+--- Perform a raw volatile 8-bit store of `val` to `ptr_addr`.
+public write_u8: (ptr_addr: u64, val: u8) -> none =
+    assembler.block(
+        "strb {v}, [{p}]",
+        in p: u64 at general = ptr_addr,
+        in v: u32 at general = u32(val)
+    )
+end write_u8
+
+--- Read a 32-bit MMIO register followed by a full-system `dsb sy` barrier.
+public mmio_read_u32: (ptr_addr: u64) -> (val: u32) =
+    val = assembler.block(
+        "ldr {res}, [{p}]\ndsb sy",
+        out res: u32 at general,
+        in p: u64 at general = ptr_addr
+    )
+end mmio_read_u32
+
+--- Write a 32-bit MMIO register bracketed by `dsb sy` barriers for strict device ordering.
+public mmio_write_u32: (ptr_addr: u64, val: u32) -> none =
+    assembler.block(
+        "dsb sy\nstr {v}, [{p}]\ndsb sy",
+        in p: u64 at general = ptr_addr,
+        in v: u32 at general = val
+    )
+end mmio_write_u32
+
+--- Execute an ARMv8 full-system Data Synchronization Barrier (`dsb sy`).
+public dsb_sy: () -> none =
+    assembler.block("dsb sy")
+end dsb_sy
+
+--- Print a byte slice to the kernel debug console.
+public debug_print: (s: []u8) -> none =
+    mut i: usize = 0
+    while i < lenof s do
+        debug_put_char(s[i])
+        i = i + 1
+    end while
+end debug_print
+
+--- Print `val` as a fixed-width 16-digit lowercase hexadecimal literal (`0x...`)
+--- to the kernel debug console.
+public debug_print_hex: (val: u64) -> none =
+    debug_print("0x")
+    mut shift: u64 = 60
+    mut done := false
+    while not done do
+        nibble := u8((val >> shift) & 0xF)
+        mut ch: u8 = ascii_hex_alpha_base + nibble
+        if nibble < 10 then
+            ch = ascii_zero + nibble
+        end if
+        debug_put_char(ch)
+        if shift == 0 then
+            done = true
+        else
+            shift = shift - 4
+        end if
+    end while
+end debug_print_hex
+
+--- Print `val` in unsigned base-10 to the kernel debug console.
+public debug_print_dec: (val: u64) -> none =
+    if val == 0 then
+        debug_put_char(ascii_zero)
+        return
+    end if
+    mut buf: [24]u8 = zeroed
+    mut n: u64 = val
+    mut count: usize = 0
+    while n > 0 do
+        digit := u8(n % 10)
+        buf[count] = ascii_zero + digit
+        count = count + 1
+        n = n / 10
+    end while
+    while count > 0 do
+        count = count - 1
+        debug_put_char(buf[count])
+    end while
+end debug_print_dec
+
+-- ============================================================================
+-- Syscall & IPC Buffer Primitives
+-- ============================================================================
+
+--- Pack an `seL4_MessageInfo_t` tag word (aarch64 bit layout):
+--- bits 63..12 = `label` (52 bits), bits 11..9 = `caps_unwrapped` (3 bits),
+--- bits 8..7 = `extra_caps` (2 bits), bits 6..0 = `length` (7 bits, max 120 words).
+public msg_info_new: (label: u64, caps_unwrapped: u64, extra_caps: u64, length: u64) -> (tag: u64) =
+    tag = ((label & 0xFFFFFFFFFFFFF) << 12) | ((caps_unwrapped & 0x7) << 9) | ((extra_caps & 0x3) << 7) | (length & 0x7F)
+end msg_info_new
+
+--- Extract the 52-bit label (or `seL4_Error` code on kernel replies) from a message tag.
+public msg_info_label: (tag: u64) -> (label: u64) =
+    label = (tag >> 12) & 0xFFFFFFFFFFFFF
+end msg_info_label
+
+--- Extract the 7-bit message word count (`length`) from a message tag.
+public msg_info_length: (tag: u64) -> (length: u64) =
+    length = tag & 0x7F
+end msg_info_length
+
+--- Write message register `idx` (`0..119`) into `ipc_buf`'s `msg[]` array.
+--- Kernel invocations read `mr0..mr3` from registers `x2..x5` and `mr4..` from `msg[4..]`.
+public ipc_set_mr: (ipc_buf: u64, idx: u64, val: u64) -> none =
+    write_u64(ipc_buf + ipc_msg_offset + (idx * 8), val)
+end ipc_set_mr
+
+--- Write extra capability slot `idx` (`0..2`) into `ipc_buf`'s `caps_or_badges[]` array.
+public ipc_set_cap: (ipc_buf: u64, idx: u64, cap: u64) -> none =
+    write_u64(ipc_buf + ipc_caps_offset + (idx * 8), cap)
+end ipc_set_cap
+
+--- Issue a raw seL4 aarch64 syscall (`svc #0`) and spill all six return registers
+--- into the 48-byte buffer at `out_buf`:
+---   `out_buf + 0`  = `x0` (sender badge on `Recv`/`ReplyRecv`)
+---   `out_buf + 8`  = `x1` (reply `seL4_MessageInfo_t` tag)
+---   `out_buf + 16` = `x2` (`mr0`)
+---   `out_buf + 24` = `x3` (`mr1`)
+---   `out_buf + 32` = `x4` (`mr2`)
+---   `out_buf + 40` = `x5` (`mr3`)
+public syscall_raw: (sys: i64, dest: u64, info: u64, mr0: u64, mr1: u64, mr2: u64, mr3: u64, out_buf: u64) -> none =
+    assembler.block(
+        "svc #0\nstr x0, [x9, #0]\nstr x1, [x9, #8]\nstr x2, [x9, #16]\nstr x3, [x9, #24]\nstr x4, [x9, #32]\nstr x5, [x9, #40]",
+        in a0: u64 at x0 = dest,
+        in a1: u64 at x1 = info,
+        in a2: u64 at x2 = mr0,
+        in a3: u64 at x3 = mr1,
+        in a4: u64 at x4 = mr2,
+        in a5: u64 at x5 = mr3,
+        in sc: i64 at x7 = sys,
+        in ob: u64 at x9 = out_buf
+    )
+end syscall_raw
+
+--- Invoke kernel capability `dest` via `seL4_Call`, using `ipc_buf + ipc_scratch_offset`
+--- for register spill, and return the `seL4_Error` code from the reply tag label.
+public invoke: (ipc_buf: u64, dest: u64, tag: u64, mr0: u64, mr1: u64, mr2: u64, mr3: u64) -> (err: u64) =
+    scratch := ipc_buf + ipc_scratch_offset
+    syscall_raw(sys_call, dest, tag, mr0, mr1, mr2, mr3, scratch)
+    out_tag := read_u64(scratch + 8)
+    err = msg_info_label(out_tag)
+end invoke
+
+-- ============================================================================
+-- Kernel Object Invocation Wrappers
+-- ============================================================================
+
+--- Retype `num_objects` objects of type `obj_type` (size `2^size_bits` where applicable)
+--- from `untyped` into CNode `root` (resolved via `node_index`/`node_depth`, 0/0 for
+--- `root` directly) starting at CSlot `node_offset`.
+public untyped_retype: (ipc_buf: u64, untyped: u64, obj_type: u64, size_bits: u64, root: u64, node_index: u64, node_depth: u64, node_offset: u64, num_objects: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, root)
+    ipc_set_mr(ipc_buf, 4, node_offset)
+    ipc_set_mr(ipc_buf, 5, num_objects)
+    tag := msg_info_new(inv_untyped_retype, 0, 1, 6)
+    err = invoke(ipc_buf, untyped, tag, obj_type, size_bits, node_index, node_depth)
+end untyped_retype
+
+--- Mint a capability from `(src_root, src_index, src_depth)` into
+--- `(dest_cnode, dest_index, dest_depth)` with seL4 capability `rights` and `badge`.
+--- The destination CSlot must be empty.
+public cnode_mint: (ipc_buf: u64, dest_cnode: u64, dest_index: u64, dest_depth: u64, src_root: u64, src_index: u64, src_depth: u64, rights: u64, badge: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, src_root)
+    ipc_set_mr(ipc_buf, 4, rights)
+    ipc_set_mr(ipc_buf, 5, badge)
+    tag := msg_info_new(inv_cnode_mint, 0, 1, 6)
+    err = invoke(ipc_buf, dest_cnode, tag, dest_index, dest_depth, src_index, src_depth)
+end cnode_mint
+
+--- Delete the capability at `(dest_cnode, index, depth)`, leaving the CSlot empty.
+public cnode_delete: (ipc_buf: u64, dest_cnode: u64, index: u64, depth: u64) -> (err: u64) =
+    tag := msg_info_new(inv_cnode_delete, 0, 0, 2)
+    err = invoke(ipc_buf, dest_cnode, tag, index, depth, 0, 0)
+end cnode_delete
+
+--- Revoke all child capabilities derived from `(dest_cnode, index, depth)`.
+public cnode_revoke: (ipc_buf: u64, dest_cnode: u64, index: u64, depth: u64) -> (err: u64) =
+    tag := msg_info_new(inv_cnode_revoke, 0, 0, 2)
+    err = invoke(ipc_buf, dest_cnode, tag, index, depth, 0, 0)
+end cnode_revoke
+
+--- Save the calling thread's implicit reply capability into empty CSlot
+--- `(dest_cnode, index, depth)` so the server can perform nested IPC before replying.
+public cnode_save_caller: (ipc_buf: u64, dest_cnode: u64, index: u64, depth: u64) -> (err: u64) =
+    tag := msg_info_new(inv_cnode_save_caller, 0, 0, 2)
+    err = invoke(ipc_buf, dest_cnode, tag, index, depth, 0, 0)
+end cnode_save_caller
+
+--- Map an intermediate ARMv8 page table `pt` into `vspace` covering `vaddr`.
+--- Maps one missing translation level per call; callers iterate on `failed_lookup`.
+public arm_page_table_map: (ipc_buf: u64, pt: u64, vspace: u64, vaddr: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, vspace)
+    tag := msg_info_new(inv_arm_page_table_map, 0, 1, 2)
+    err = invoke(ipc_buf, pt, tag, vaddr, vm_attr_default, 0, 0)
+end arm_page_table_map
+
+--- Map 4 KiB frame capability `frame` into `vspace` at page-aligned `vaddr` with
+--- seL4 `rights` and ARMv8 VM attributes `attr`. Returns `failed_lookup` if an
+--- intermediate page table level is missing.
+public arm_page_map: (ipc_buf: u64, frame: u64, vspace: u64, vaddr: u64, rights: u64, attr: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, vspace)
+    tag := msg_info_new(inv_arm_page_map, 0, 1, 3)
+    err = invoke(ipc_buf, frame, tag, vaddr, rights, attr, 0)
+end arm_page_map
+
+--- Unmap `frame` from whichever VSpace it is currently mapped into.
+public arm_page_unmap: (ipc_buf: u64, frame: u64) -> (err: u64) =
+    tag := msg_info_new(inv_arm_page_unmap, 0, 0, 0)
+    err = invoke(ipc_buf, frame, tag, 0, 0, 0, 0)
+end arm_page_unmap
+
+--- Synchronize data and instruction caches over `[start_offset .. end_offset)` of
+--- mapped `frame` (required on ARMv8 before executing newly written code pages).
+public arm_page_unify_instruction: (ipc_buf: u64, frame: u64, start_offset: u64, end_offset: u64) -> (err: u64) =
+    tag := msg_info_new(inv_arm_page_unify_instruction, 0, 0, 2)
+    err = invoke(ipc_buf, frame, tag, start_offset, end_offset, 0, 0)
+end arm_page_unify_instruction
+
+--- Assign an ASID from `asid_pool` to a newly retyped ARMv8 `vspace` root.
+--- Must succeed before mapping pages or configuring a TCB with `vspace`.
+public arm_asid_pool_assign: (ipc_buf: u64, asid_pool: u64, vspace: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, vspace)
+    tag := msg_info_new(inv_arm_asid_pool_assign, 0, 1, 0)
+    err = invoke(ipc_buf, asid_pool, tag, 0, 0, 0, 0)
+end arm_asid_pool_assign
+
+--- Configure `tcb` with fault endpoint `fault_ep` (0 for none), CSpace root and
+--- guard data `cspace_data` (`64 - radix` for a flat single-level CNode), VSpace
+--- root `vspace_root`, and mapped IPC buffer `(buffer_vaddr, buffer_frame)`.
+public tcb_configure: (ipc_buf: u64, tcb: u64, fault_ep: u64, cspace_root: u64, cspace_data: u64, vspace_root: u64, buffer_vaddr: u64, buffer_frame: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, cspace_root)
+    ipc_set_cap(ipc_buf, 1, vspace_root)
+    ipc_set_cap(ipc_buf, 2, buffer_frame)
+    tag := msg_info_new(inv_tcb_configure, 0, 3, 4)
+    err = invoke(ipc_buf, tcb, tag, fault_ep, cspace_data, 0, buffer_vaddr)
+end tcb_configure
+
+--- Set the scheduling priority of `tcb` to `prio` (`0..max_priority`), bounded
+--- by the priority of `authority` (typically `cap_init_tcb`).
+public tcb_set_priority: (ipc_buf: u64, tcb: u64, authority: u64, prio: u64) -> (err: u64) =
+    ipc_set_cap(ipc_buf, 0, authority)
+    tag := msg_info_new(inv_tcb_set_priority, 0, 1, 1)
+    err = invoke(ipc_buf, tcb, tag, prio, 0, 0, 0)
+end tcb_set_priority
+
+--- Initialize `tcb`'s first four aarch64 user context registers (`pc`, `sp`,
+--- `spsr = 0` for EL0t, and `x0 = x0_val`) and immediately resume the thread
+--- if bit 0 of `resume` is set.
+public tcb_write_registers: (ipc_buf: u64, tcb: u64, resume: u64, pc: u64, sp: u64, x0_val: u64) -> (err: u64) =
+    ipc_set_mr(ipc_buf, 4, 0)
+    ipc_set_mr(ipc_buf, 5, x0_val)
+    tag := msg_info_new(inv_tcb_write_registers, 0, 0, 6)
+    err = invoke(ipc_buf, tcb, tag, resume & 1, 4, pc, sp)
+end tcb_write_registers
+
+--- Suspend `tcb` so it is no longer runnable.
+public tcb_suspend: (ipc_buf: u64, tcb: u64) -> (err: u64) =
+    tag := msg_info_new(inv_tcb_suspend, 0, 0, 0)
+    err = invoke(ipc_buf, tcb, tag, 0, 0, 0, 0)
+end tcb_suspend
+
+--- Resume a previously suspended `tcb`.
+public tcb_resume: (ipc_buf: u64, tcb: u64) -> (err: u64) =
+    tag := msg_info_new(inv_tcb_resume, 0, 0, 0)
+    err = invoke(ipc_buf, tcb, tag, 0, 0, 0, 0)
+end tcb_resume

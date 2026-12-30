@@ -1,4 +1,6 @@
-# Signet OS Syscall, IPC & `.signet.caps` Specification
+# Signet Syscall, IPC & `.signet.caps` Specification
+
+> **Status note:** `READ`, `WRITE`, `STAT`, `LIST`, `SPAWN`, `PS`, and `.signet.caps` (`PT_SIGNET_CAPS`) are implemented today; `WALK`, `OPEN`, `CREATE`, `CLOSE`, and `sring` async rings are the next-stage target interface.
 
 **Signet** uses a **Hybrid capability model** atop raw seL4:
 - **Fuchsia-style foundation:** every OS object is an unforgeable, badged seL4 Endpoint capability (plus optional shared-memory frame for bulk data). Zero ambient authority.
