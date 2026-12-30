@@ -22,6 +22,8 @@ pl011_irq_badge: u64 = 0x100
 virtio_paddr: u64 = 0x0A000000
 virtio_vaddr: u64 = 0x31000000
 virtio_pages: u64 = 4
+virtio_irq_base: u64 = 48 -- GIC SPI 16 (slot 0 = IRQ 48, slot S = 48 + S)
+blk_irq_badge: u64 = 0x200
 dma_vaddr: u64 = 0x32000000
 dma_off_paddr: u64 = 0xF00
 blk_sring_vaddr: u64 = 0x33000000
@@ -64,6 +66,7 @@ st_last_vspace: u64 = 96
 st_last_cnode: u64 = 104
 st_active_ut: u64 = 112 -- current untyped used by `alloc_object` (main ram_ut or child slab)
 st_active_pid: u64 = 120 -- 0 = core service (not tracked in slab), 1..8 = dynamic proc slot
+st_irq_ntfn: u64 = 128 -- optional IRQ Notification cap passed to `load_elf_manifest`
 
 -- Pool page (`pool_vaddr`, 4 KiB):
 --   +0x000..+0x3FF  global free CSlot stack (up to 120 CSlots)
@@ -327,6 +330,12 @@ load_elf_manifest: (st: u64, elf_base: u64, service_ep: u64, irq_cap: u64, uart_
                         if cap_id == ipc.cap_id_ninep and ninep_ep <> 0 then
                             check_err("mint_ninep", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ninep_ep, sel4.cspace_depth_root, sel4.rights_call, 0))
                         end if
+                        if cap_id == ipc.cap_id_irq_ntfn then
+                            ntfn_cap := sel4.read_u64(st + st_irq_ntfn)
+                            if ntfn_cap <> 0 then
+                                check_err("mint_irq_ntfn", sel4.cnode_copy(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ntfn_cap, sel4.cspace_depth_root, sel4.rights_read))
+                            end if
+                        end if
                     end if
                     ci = ci + 1
                 end while
@@ -476,6 +485,33 @@ retype_device_frames: (st: u64, bi: u64, target_paddr: u64, num_pages: u64, out_
         i = i + 1
     end while
 end retype_device_frames
+
+-- Probe VirtIO-MMIO pages (0x0A000000..0x0A003FFF) to find the slot (`0..31`)
+-- hosting `target_dev_id` (e.g. 2 = virtio-blk) so we bind its exact GIC SPI IRQ (`48 + slot`).
+find_virtio_slot: (st: u64, caps_addr: u64, target_dev_id: u32) -> (slot: u64) =
+    ipc_buf := sel4.read_u64(st + st_ipc_buf)
+    slot = 999
+    mut p: u64 = 0
+    while p < virtio_pages do
+        frame := sel4.read_u64(caps_addr + (p * 8))
+        check_err("probe_vio_map", map_page_attr(st, sel4.cap_init_vspace, frame, elf_scratch_vaddr, sel4.rights_rw, sel4.vm_attr_device))
+        mut s: u64 = 0
+        while s < 8 do
+            base := elf_scratch_vaddr + (s * 0x200)
+            if sel4.mmio_read_u32(base + 0) == u32(0x74726976) and sel4.mmio_read_u32(base + 4) == u32(2) and sel4.mmio_read_u32(base + 8) == target_dev_id then
+                slot = (p * 8) + s
+                s = 8
+            else
+                s = s + 1
+            end if
+        end while
+        check_err("probe_vio_unmap", sel4.arm_page_unmap(ipc_buf, frame))
+        if slot < 32 then
+            return
+        end if
+        p = p + 1
+    end while
+end find_virtio_slot
 
 map_device_copies_to_vspace: (st: u64, target_vspace: u64, caps_addr: u64, num_pages: u64, dst_vaddr: u64) -> none =
     ipc_buf := sel4.read_u64(st + st_ipc_buf)
@@ -674,7 +710,20 @@ public root_main: (bi: u64) -> none =
 
     virtio_caps_buf := ipc_buf + 0xB40
     if retype_device_frames(st, bi, virtio_paddr, virtio_pages, virtio_caps_buf) then
-        t_blk := load_elf_manifest(st, blkd_elf, blk_ep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+        blk_slot := find_virtio_slot(st, virtio_caps_buf, u32(2))
+        mut blk_irq: u64 = 0
+        mut blk_ntfn: u64 = 0
+        if blk_slot < 32 then
+            blk_irq = alloc_slot(st)
+            check_err("irq_get_blk", sel4.irq_control_get(ipc_buf, virtio_irq_base + blk_slot, sel4.cap_init_cnode, blk_irq, sel4.cspace_depth_root))
+            blk_ntfn = alloc_object(st, sel4.obj_notification, sel4.obj_notification_bits)
+            blk_ntfn_badged := alloc_slot(st)
+            check_err("mint_blk_ntfn", sel4.cnode_mint(ipc_buf, sel4.cap_init_cnode, blk_ntfn_badged, sel4.cspace_depth_root, sel4.cap_init_cnode, blk_ntfn, sel4.cspace_depth_root, sel4.rights_all, blk_irq_badge))
+            check_err("irq_set_blk", sel4.irq_handler_set_notification(ipc_buf, blk_irq, blk_ntfn_badged))
+        end if
+        sel4.write_u64(st + st_irq_ntfn, blk_ntfn)
+        t_blk := load_elf_manifest(st, blkd_elf, blk_ep, blk_irq, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+        sel4.write_u64(st + st_irq_ntfn, 0)
         blk_vs := sel4.read_u64(st + st_last_vspace)
         map_device_copies_to_vspace(st, blk_vs, virtio_caps_buf, virtio_pages, virtio_vaddr)
         _ = alloc_dma_for_vspace(st, bi, blk_vs)
@@ -685,7 +734,7 @@ public root_main: (bi: u64) -> none =
             spg = spg + 1
         end while
         check_err("resume_blkd", sel4.tcb_resume(ipc_buf, t_blk))
-        ipc.console_write(ipc_buf, uart_ep, "[blkd.elf] isolated virtio-blk + sring driver online.\n")
+        ipc.console_write(ipc_buf, uart_ep, "[blkd.elf] isolated virtio-blk + sring + IRQ driver online.\n")
 
         t_9p := load_elf_manifest(st, ninepd_elf, ninep_ep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
         ninep_vs := sel4.read_u64(st + st_last_vspace)

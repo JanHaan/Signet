@@ -53,6 +53,8 @@ dma_off_paddr: u64 = 0xF00  -- physical address of this DMA page
 dma_off_meta: u64 = 0xC00   -- 4 x 24 B batch SQE metadata (op, buf_off, user_data)
 
 cap_ep: u64 = 1
+cap_irq: u64 = 2
+cap_irq_ntfn: u64 = 3
 stat_kind_device: u64 = 3
 
 virtio_blk_find: () -> (dev_base: u64) =
@@ -103,8 +105,9 @@ virtio_blk_init: (dev: u64, dma_paddr: u64) -> (ok: bool) =
     ok = true
 end virtio_blk_init
 
--- Submit `count` (1..4) pre-populated descriptor chains in a SINGLE VirtIO MMIO kick!
-virtio_blk_submit_batch: (dev: u64, count: u64) -> (ok: bool) =
+-- Submit `count` (1..4) pre-populated descriptor chains in a SINGLE VirtIO MMIO kick
+-- and block at 0% CPU on `cap_irq_ntfn` until the VirtIO SPI IRQ fires!
+virtio_blk_submit_batch: (ipc_buf: u64, dev: u64, count: u64) -> (ok: bool) =
     prev_used := sel4.read_u16(blk_dma_vaddr + dma_off_used + 2)
     avail_idx := sel4.read_u16(blk_dma_vaddr + dma_off_avail + 2)
     mut i: u64 = 0
@@ -118,15 +121,22 @@ virtio_blk_submit_batch: (dev: u64, count: u64) -> (ok: bool) =
     sel4.dsb_sy()
     sel4.mmio_write_u32(dev + virtio_reg_queue_notify, 0)
 
-    mut spins: u64 = 0
-    while (((sel4.read_u16(blk_dma_vaddr + dma_off_used + 2) - prev_used) & 0xFFFF) < count) and spins < virtio_poll_limit do
+    irq_scratch := ipc_buf + 0x840
+    while ((sel4.read_u16(blk_dma_vaddr + dma_off_used + 2) - prev_used) & 0xFFFF) < count do
+        -- Block at 0% CPU on the IRQ Notification (does NOT disturb `tcbCaller`!)
+        sel4.syscall_raw(sel4.sys_recv, cap_irq_ntfn, 0, 0, 0, 0, 0, irq_scratch)
+        isr := sel4.mmio_read_u32(dev + virtio_reg_isr)
+        if isr <> 0 then
+            sel4.mmio_write_u32(dev + virtio_reg_isr_ack, isr)
+        end if
+        _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
         sel4.dsb_sy()
-        spins = spins + 1
     end while
     sel4.dsb_sy()
-    isr := sel4.mmio_read_u32(dev + virtio_reg_isr)
-    if isr <> 0 then
-        sel4.mmio_write_u32(dev + virtio_reg_isr_ack, isr)
+    isr_fin := sel4.mmio_read_u32(dev + virtio_reg_isr)
+    if isr_fin <> 0 then
+        sel4.mmio_write_u32(dev + virtio_reg_isr_ack, isr_fin)
+        _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
     end if
     ok = ((sel4.read_u16(blk_dma_vaddr + dma_off_used + 2) - prev_used) & 0xFFFF) >= count
 end virtio_blk_submit_batch
@@ -165,9 +175,9 @@ virtio_blk_prep_slot: (dma_paddr: u64, slot_idx: u64, is_write: u64, sector: u64
     sel4.write_u16(d2 + 14, 0)
 end virtio_blk_prep_slot
 
-virtio_blk_io: (dev: u64, dma_paddr: u64, is_write: u64, sector: u64) -> (ok: bool) =
+virtio_blk_io: (ipc_buf: u64, dev: u64, dma_paddr: u64, is_write: u64, sector: u64) -> (ok: bool) =
     virtio_blk_prep_slot(dma_paddr, 0, is_write, sector)
-    ok = virtio_blk_submit_batch(dev, 1) and sel4.read_u8(blk_dma_vaddr + dma_off_status) == u8(0)
+    ok = virtio_blk_submit_batch(ipc_buf, dev, 1) and sel4.read_u8(blk_dma_vaddr + dma_off_status) == u8(0)
 end virtio_blk_io
 
 link(symbol: "_start")
@@ -186,6 +196,9 @@ public app_main: (ipc_buf: u64) -> none =
     mut ready := false
     if dev <> 0 then
         ready = virtio_blk_init(dev, dma_paddr)
+        if ready then
+            _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
+        end if
     end if
     scratch := ipc_buf + sel4.ipc_scratch_offset
     payload := ipc_buf + ipc.payload_offset
@@ -206,7 +219,7 @@ public app_main: (ipc_buf: u64) -> none =
                 if n > blk_sector_size then
                     n = blk_sector_size
                 end if
-                if virtio_blk_io(dev, dma_paddr, 0, sector) then
+                if virtio_blk_io(ipc_buf, dev, dma_paddr, 0, sector) then
                     mut i: u64 = 0
                     while i < n do
                         sel4.write_u8(payload + i, sel4.read_u8(blk_dma_vaddr + dma_off_data + i))
@@ -236,7 +249,7 @@ public app_main: (ipc_buf: u64) -> none =
                     end if
                     i = i + 1
                 end while
-                if virtio_blk_io(dev, dma_paddr, 1, sector) then
+                if virtio_blk_io(ipc_buf, dev, dma_paddr, 1, sector) then
                     rep_st = ipc.status_ok
                     rep_mr1 = n
                 else
@@ -283,7 +296,7 @@ public app_main: (ipc_buf: u64) -> none =
                     end while
 
                     if batch_n > 0 then
-                        batch_ok := virtio_blk_submit_batch(dev, batch_n)
+                        batch_ok := virtio_blk_submit_batch(ipc_buf, dev, batch_n)
                         kicks = kicks + 1
                         mut j: u64 = 0
                         while j < batch_n do

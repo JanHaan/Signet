@@ -166,6 +166,9 @@ public cap_id_self_cnode: u64 = 8
 --- `.signet.caps` capability ID for the host-shared `virtio-9p` driver (`9pd`, `/host`).
 public cap_id_ninep: u64 = 9
 
+--- `.signet.caps` capability ID for a driver's IRQ notification (`rights_read`).
+public cap_id_irq_ntfn: u64 = 10
+
 --- Signet VFS/manifest right bitmask: read-only (`0b01`).
 public cap_right_ro: u64 = 1
 
