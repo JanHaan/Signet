@@ -258,14 +258,6 @@ public mmio_write_u32: (ptr_addr: u64, val: u32) -> none =
     )
 end mmio_write_u32
 
-public mul_wrap: (a: u64, b: u64) -> (res: u64) =
-    res = assembler.block(
-        "imulq {y}, {x}",
-        inout x: u64 at rax = a,
-        in y: u64 at general = b
-    )
-end mul_wrap
-
 -- ============================================================================
 -- Debug Printing Utilities
 -- ============================================================================

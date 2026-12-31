@@ -130,7 +130,7 @@ virtio_blk_submit_batch: (ipc_buf: u64, dev: u64, count: u64) -> (ok: bool) =
     sel4.mmio_write_u32(dev + virtio_reg_queue_notify, 0)
 
     irq_scratch := ipc_buf + 0x840
-    while (((sel4.read_u16(blk_dma_vaddr + dma_off_used + 2) + 0x10000) - prev_used) & 0xFFFF) < count do
+    while ((sel4.read_u16(blk_dma_vaddr + dma_off_used + 2) -% prev_used) & 0xFFFF) < count do
         -- Block at 0% CPU on the IRQ Notification (does NOT disturb `tcbCaller`!)
         sel4.syscall_raw(sel4.sys_recv, cap_irq_ntfn, 0, 0, 0, 0, 0, irq_scratch)
         isr := sel4.mmio_read_u32(dev + virtio_reg_isr)
@@ -146,7 +146,7 @@ virtio_blk_submit_batch: (ipc_buf: u64, dev: u64, count: u64) -> (ok: bool) =
         sel4.mmio_write_u32(dev + virtio_reg_isr_ack, isr_fin)
         _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
     end if
-    ok = (((sel4.read_u16(blk_dma_vaddr + dma_off_used + 2) + 0x10000) - prev_used) & 0xFFFF) >= count
+    ok = ((sel4.read_u16(blk_dma_vaddr + dma_off_used + 2) -% prev_used) & 0xFFFF) >= count
 end virtio_blk_submit_batch
 
 -- Issue a `VIRTIO_BLK_T_FLUSH` barrier (2-descriptor chain: req + status) so all

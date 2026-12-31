@@ -124,7 +124,7 @@ virtio_pci_submit_batch: (ipc_buf: u64, io_base: u64, count: u64) -> (ok: bool) 
     mut done := false
     while not done and spins < virtio_poll_limit do
         cur_used := sel4.read_u16(blk_dma_vaddr + used_off + 2)
-        if (((cur_used + 0x10000) - prev_used) & 0xFFFF) >= count then
+        if ((cur_used -% prev_used) & 0xFFFF) >= count then
             done = true
         else
             sel4.syscall_raw(sel4.sys_recv, cap_irq_ntfn, 0, 0, 0, 0, 0, ipc_buf + sel4.ipc_scratch_offset)
@@ -137,7 +137,7 @@ virtio_pci_submit_batch: (ipc_buf: u64, io_base: u64, count: u64) -> (ok: bool) 
     _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
     sel4.dsb_sy()
     cur_fin := sel4.read_u16(blk_dma_vaddr + used_off + 2)
-    ok = (((cur_fin + 0x10000) - prev_used) & 0xFFFF) >= count
+    ok = ((cur_fin -% prev_used) & 0xFFFF) >= count
 end virtio_pci_submit_batch
 
 virtio_pci_prep_slot: (dma_paddr: u64, slot: u64, sector: u64, is_write: bool) -> none =
