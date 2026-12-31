@@ -1,6 +1,9 @@
 # Booting Signet on Raspberry Pi 4B (`bcm2711`)
 
-Signet supports **Raspberry Pi 4B** (`BOARD=rpi4`) using seL4's `bcm2711` platform, the isolated BCM2711 PL011 UART driver (`0xFE201000`, GIC-400 SPI IRQ 153), and an isolated 256 KiB RAM-backed `blkd.elf` (`src/drivers/ramblk`) backing unmodified `vfsd.elf` (`gefs` CoW B-tree + snapshots + GC) and `shell.elf`.
+Signet supports **Raspberry Pi 4B** (`BOARD=rpi4`) using seL4's `bcm2711` platform with three isolated hardware drivers:
+- **`uartd.elf`** (`src/drivers/pl011`) — BCM2711 PL011 UART0 (`0xFE201000`, GIC-400 SPI IRQ 153).
+- **`blkd.elf`** (`src/drivers/sdhci_bcm2711`) — BCM2711 EMMC2 SDHCI 3.0 (`0xFE340000`) backing unmodified `vfsd.elf` (`gefs` CoW B-tree + snapshots + GC) over `sring`. Uses a dedicated MBR partition of type **`0xDA`** ("Non-FS data") for persistent storage, and **automatically falls back to a 256 KiB RAM disk** if no `0xDA` partition is present (so Signet never touches MBR or FAT32 `kernel8.img`).
+- **`fbd.elf`** (`src/drivers/rpi_fb`) — VideoCore Mailbox (`0xFE00B000`) allocating a 1280×720×32 linear HDMI framebuffer and drawing the Signet boot splash.
 
 ---
 
@@ -53,4 +56,21 @@ screen /dev/ttyUSB0 115200
 # or: minicom -b 115200 -D /dev/ttyUSB0
 ```
 
-Power on the Pi — you should see `[uartd.elf]`, `[blkd.elf]`, `[vfsd.elf]`, and the interactive `signet>` prompt.
+Power on the Pi — you should see `[uartd.elf]`, `[blkd.elf]`, `[fbd.elf]`, `[vfsd.elf]`, and the interactive `signet>` prompt (plus the Signet splash on HDMI if a monitor is attached).
+
+---
+
+## 4. Optional: Persistent `gefs` SD Card Partition (`0xDA`)
+
+By default, `blkd.elf` (`sdhci_bcm2711`) scans the SD card's MBR for a partition of type **`0xDA`** ("Non-FS data", ≥ 256 sectors, starting at LBA ≥ 2048). If none exists, it safely falls back to a 256 KiB RAM disk without touching the SD card.
+
+To enable persistent `gefs` storage across reboots, add a small (e.g. 16 MiB) partition of type `0xDA` after the FAT32 boot partition:
+
+```sh
+sudo fdisk /dev/sdX
+# n  (new primary partition, e.g. partition 2, +16M)
+# t  (change type -> partition 2 -> da)
+# w  (write partition table)
+```
+
+On the next boot, `blkd.elf` will detect the `0xDA` partition, `vfsd.elf` will format it with `gefs` on first mount, and files/snapshots will persist across power cycles.

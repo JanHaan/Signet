@@ -1,8 +1,9 @@
 --  Signet Board Support (`aarch64` / Raspberry Pi 4B `bcm2711`):
---  Pure-Landin `_sel4_start`, initrd accessors, BCM2711 PL011 (`0xFE201000`,
---  GIC-400 SPI IRQ 153) `uartd.elf`, and 256 KiB RAM-backed `blkd.elf` (`ramblk`)
---  so unmodified `vfsd.elf` (`gefs`) + `shell.elf` + `edit.elf` + `hello.elf`
---  run on real Raspberry Pi 4B silicon.
+--  Pure-Landin `_sel4_start`, initrd accessors, and isolated hardware drivers:
+--    - `uartd.elf`: BCM2711 PL011 UART0 (`0xFE201000`, GIC-400 SPI IRQ 153)
+--    - `blkd.elf`:  BCM2711 EMMC2 SDHCI 3.0 (`0xFE340000`, persistent `0xDA`
+--                   MBR partition with automatic 256 KiB RAM fallback + `sring`)
+--    - `fbd.elf`:   BCM2711 VideoCore Mailbox (`0xFE00B000`) 1280x720x32 HDMI
 import signet/lib/sel4
 import signet/lib/ipc
 import signet/lib/tar
@@ -10,11 +11,20 @@ import signet/lib/rootcore
 
 pl011_paddr: u64 = 0xFE201000
 pl011_vaddr: u64 = 0x30000000
-pl011_irq: u64 = 153 -- GIC SPI 121 (32 + 0x79) from bcm2711 rpi4.dts
+pl011_irq: u64 = 153 -- GIC SPI 121 (32 + 0x79)
 pl011_irq_badge: u64 = 0x100
 
+emmc2_paddr: u64 = 0xFE340000
+emmc2_vaddr: u64 = 0x31000000
 ram_disk_vaddr: u64 = 0x32000000
-ram_disk_pages: u64 = 64 -- 256 KiB (512 x 512 B sectors)
+ram_disk_pages: u64 = 64 -- 256 KiB fallback RAM disk
+
+mbox_paddr: u64 = 0xFE00B000
+mbox_vaddr: u64 = 0x31000000
+dma_vaddr: u64 = 0x32000000
+dma_off_paddr: u64 = 0xF00
+fb_vaddr: u64 = 0x38000000
+max_fb_pages: u64 = 1024 -- up to 4 MiB framebuffer (1280x720x32 = 900 pages)
 
 link(symbol: "_sel4_start")
 public extern(naked) start_entry: () -> none =
@@ -48,19 +58,21 @@ public get_initrd_end: () -> (fn_addr: u64) =
     fn_addr = assembler.block("adrp {r}, _binary_initrd_tar_end\nadd {r}, {r}, :lo12:_binary_initrd_tar_end", out r: u64 at general)
 end get_initrd_end
 
-retype_device_frame: (st: u64, bi: u64, target_paddr: u64) -> (frame: u64) =
+-- Retype `num_pages` device frames starting at `target_paddr` and map them directly
+-- into `target_vspace` at `dst_vaddr` with `vm_attr_device` (power-of-two skip).
+map_device_range: (st: u64, bi: u64, target_paddr: u64, num_pages: u64, target_vspace: u64, dst_vaddr: u64) -> (ok: bool) =
     ipc_buf := sel4.read_u64(st + rootcore.st_ipc_buf)
     ut_start := sel4.read_u64(bi + rootcore.bi_off_untyped_start)
     ut_end := sel4.read_u64(bi + rootcore.bi_off_untyped_end)
     ut_count := ut_end - ut_start
     ut_list := bi + rootcore.bi_off_untyped_list
-    frame = 0
+    ok = false
     mut i: u64 = 0
     while i < ut_count do
         desc := ut_list + (i * rootcore.bi_untyped_desc_size)
         paddr := sel4.read_u64(desc)
         size := u64(1) << u64(sel4.read_u8(desc + 8))
-        if sel4.read_u8(desc + 9) <> 0 and target_paddr >= paddr and (target_paddr + sel4.page_size) <= (paddr + size) then
+        if sel4.read_u8(desc + 9) <> 0 and target_paddr >= paddr and (target_paddr + (num_pages * sel4.page_size)) <= (paddr + size) then
             ut_cap := ut_start + i
             mut cur := paddr
             while cur < target_paddr do
@@ -84,41 +96,78 @@ retype_device_frame: (st: u64, bi: u64, target_paddr: u64) -> (frame: u64) =
                 end if
                 cur = cur + (u64(1) << step_bits)
             end while
-            frame = rootcore.alloc_slot(st)
-            rootcore.check_err("retype_dev", sel4.untyped_retype(ipc_buf, ut_cap, sel4.obj_small_page, sel4.obj_small_page_bits, sel4.cap_init_cnode, 0, 0, frame, 1))
+            mut p: u64 = 0
+            while p < num_pages do
+                frame := rootcore.alloc_slot(st)
+                rootcore.check_err("retype_dev", sel4.untyped_retype(ipc_buf, ut_cap, sel4.obj_small_page, sel4.obj_small_page_bits, sel4.cap_init_cnode, 0, 0, frame, 1))
+                rootcore.check_err("map_dev_rng", rootcore.map_page_attr(st, target_vspace, frame, dst_vaddr + (p * sel4.page_size), sel4.rights_rw, sel4.vm_attr_device))
+                p = p + 1
+            end while
+            ok = true
             return
         end if
         i = i + 1
     end while
-end retype_device_frame
+end map_device_range
+
+alloc_dma_for_vspace: (st: u64, bi: u64, target_vspace: u64) -> (dma_paddr: u64) =
+    ipc_buf := sel4.read_u64(st + rootcore.st_ipc_buf)
+    main_ut := sel4.read_u64(st + rootcore.st_ram_untyped)
+    used_dma_ut := sel4.read_u64(st + rootcore.st_dma_used_ut)
+    ut_start := sel4.read_u64(bi + rootcore.bi_off_untyped_start)
+    ut_end := sel4.read_u64(bi + rootcore.bi_off_untyped_end)
+    ut_count := ut_end - ut_start
+    ut_list := bi + rootcore.bi_off_untyped_list
+    dma_paddr = 0
+    mut i: u64 = 0
+    while i < ut_count do
+        ut_cap := ut_start + i
+        desc := ut_list + (i * rootcore.bi_untyped_desc_size)
+        paddr := sel4.read_u64(desc)
+        if sel4.read_u8(desc + 9) == 0 and ut_cap <> main_ut and ut_cap > used_dma_ut and paddr < 0x3B000000 and u64(sel4.read_u8(desc + 8)) >= sel4.obj_small_page_bits then
+            frame := rootcore.alloc_slot(st)
+            if sel4.untyped_retype(ipc_buf, ut_cap, sel4.obj_small_page, sel4.obj_small_page_bits, sel4.cap_init_cnode, 0, 0, frame, 1) == sel4.no_error then
+                rootcore.check_err("dma_stage_map", rootcore.map_page_attr(st, sel4.cap_init_vspace, frame, rootcore.elf_scratch_vaddr, sel4.rights_rw, sel4.vm_attr_device))
+                sel4.write_u64(rootcore.elf_scratch_vaddr + dma_off_paddr, paddr)
+                rootcore.check_err("dma_stage_unmap", sel4.page_unmap(ipc_buf, frame))
+                rootcore.check_err("dma_drv_map", rootcore.map_page_attr(st, target_vspace, frame, dma_vaddr, sel4.rights_rw, sel4.vm_attr_device))
+                sel4.write_u64(st + rootcore.st_dma_used_ut, ut_cap)
+                dma_paddr = paddr
+                return
+            end if
+        end if
+        i = i + 1
+    end while
+end alloc_dma_for_vspace
 
 public boot_drivers: (st: u64, bi: u64, tar_start: u64, tar_end: u64, uart_ep: u64, blk_ep: u64, ninep_ep: u64, sring_caps_buf: u64) -> (base_active: u64, first_seq_pid: u64) =
     _ = ninep_ep
     ipc_buf := sel4.read_u64(st + rootcore.st_ipc_buf)
+    scratch := ipc_buf + sel4.ipc_scratch_offset
     uartd_elf := tar.find(tar_start, tar_end, "uartd.elf")
     blkd_elf := tar.find(tar_start, tar_end, "blkd.elf")
+    fbd_elf := tar.find(tar_start, tar_end, "fbd.elf")
 
     -- 1. BCM2711 PL011 UART0 (`0xFE201000`, GIC IRQ 153) -> `uartd.elf`
-    pl011_frame := retype_device_frame(st, bi, pl011_paddr)
-    if pl011_frame <> 0 then
-        uart_irq := rootcore.alloc_slot(st)
-        rootcore.check_err("irq_get_pl011", sel4.irq_control_get(ipc_buf, pl011_irq, sel4.cap_init_cnode, uart_irq, sel4.cspace_depth_root))
-        uart_ntfn := rootcore.alloc_object(st, sel4.obj_notification, sel4.obj_notification_bits)
-        uart_ntfn_badged := rootcore.alloc_slot(st)
-        rootcore.check_err("mint_uart_ntfn", sel4.cnode_mint(ipc_buf, sel4.cap_init_cnode, uart_ntfn_badged, sel4.cspace_depth_root, sel4.cap_init_cnode, uart_ntfn, sel4.cspace_depth_root, sel4.rights_all, pl011_irq_badge))
-        rootcore.check_err("irq_set_ntfn", sel4.irq_handler_set_notification(ipc_buf, uart_irq, uart_ntfn_badged))
+    uart_irq := rootcore.alloc_slot(st)
+    rootcore.check_err("irq_get_pl011", sel4.irq_control_get(ipc_buf, pl011_irq, sel4.cap_init_cnode, uart_irq, sel4.cspace_depth_root))
+    uart_ntfn := rootcore.alloc_object(st, sel4.obj_notification, sel4.obj_notification_bits)
+    uart_ntfn_badged := rootcore.alloc_slot(st)
+    rootcore.check_err("mint_uart_ntfn", sel4.cnode_mint(ipc_buf, sel4.cap_init_cnode, uart_ntfn_badged, sel4.cspace_depth_root, sel4.cap_init_cnode, uart_ntfn, sel4.cspace_depth_root, sel4.rights_all, pl011_irq_badge))
+    rootcore.check_err("irq_set_ntfn", sel4.irq_handler_set_notification(ipc_buf, uart_irq, uart_ntfn_badged))
 
-        t_uart := rootcore.load_elf_manifest(st, uartd_elf, uart_ep, uart_irq, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
-        uart_vs := sel4.read_u64(st + rootcore.st_last_vspace)
-        rootcore.check_err("map_pl011", rootcore.map_page_attr(st, uart_vs, pl011_frame, pl011_vaddr, sel4.rights_rw, sel4.vm_attr_device))
+    t_uart := rootcore.load_elf_manifest(st, uartd_elf, uart_ep, uart_irq, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+    uart_vs := sel4.read_u64(st + rootcore.st_last_vspace)
+    if map_device_range(st, bi, pl011_paddr, 1, uart_vs, pl011_vaddr) then
         rootcore.check_err("bind_uart_ntfn", sel4.tcb_bind_notification(ipc_buf, t_uart, uart_ntfn))
         rootcore.check_err("resume_uartd", sel4.tcb_resume(ipc_buf, t_uart))
         ipc.console_write(ipc_buf, uart_ep, "[uartd.elf] isolated BCM2711 PL011 IRQ-153 driver online.\n")
     end if
 
-    -- 2. Isolated 256 KiB RAM-backed block driver (`ramblk` -> `blkd.elf`) + shared `sring`
+    -- 2. BCM2711 EMMC2 SDHCI 3.0 (`0xFE340000`) + 256 KiB RAM fallback + `sring` -> `blkd.elf`
     t_blk := rootcore.load_elf_manifest(st, blkd_elf, blk_ep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
     blk_vs := sel4.read_u64(st + rootcore.st_last_vspace)
+    _ = map_device_range(st, bi, emmc2_paddr, 1, blk_vs, emmc2_vaddr)
     mut rp: u64 = 0
     while rp < ram_disk_pages do
         rf := rootcore.alloc_object(st, sel4.obj_small_page, sel4.obj_small_page_bits)
@@ -133,14 +182,42 @@ public boot_drivers: (st: u64, bi: u64, tar_start: u64, tar_end: u64, uart_ep: u
         spg = spg + 1
     end while
     rootcore.check_err("resume_blkd", sel4.tcb_resume(ipc_buf, t_blk))
-    ipc.console_write(ipc_buf, uart_ep, "[blkd.elf] isolated 256 KiB ramblk + sring driver online.\n")
+    stag := sel4.msg_info_new(0, 0, 0, 1)
+    sel4.syscall_raw(sel4.sys_call, blk_ep, stag, ipc.op_stat, 0, 0, 0, scratch)
+    if sel4.read_u64(scratch + 32) <> 0 then
+        ipc.console_write(ipc_buf, uart_ep, "[blkd.elf] isolated BCM2711 EMMC2 SDHCI (0xDA partition) + sring online.\n")
+    else
+        ipc.console_write(ipc_buf, uart_ep, "[blkd.elf] isolated BCM2711 EMMC2 (no 0xDA partition -> 256 KiB RAM fallback).\n")
+    end if
 
-    base_active = 4
-    first_seq_pid = 5
+    -- 3. BCM2711 VideoCore Mailbox HDMI Framebuffer (`0xFE00B000`) -> `fbd.elf`
+    fb_ep := rootcore.alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
+    t_fb := rootcore.load_elf_manifest(st, fbd_elf, fb_ep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+    fb_vs := sel4.read_u64(st + rootcore.st_last_vspace)
+    _ = map_device_range(st, bi, mbox_paddr, 1, fb_vs, mbox_vaddr)
+    _ = alloc_dma_for_vspace(st, bi, fb_vs)
+    rootcore.check_err("resume_fbd", sel4.tcb_resume(ipc_buf, t_fb))
+
+    sel4.syscall_raw(sel4.sys_call, fb_ep, stag, ipc.op_stat, 0, 0, 0, scratch)
+    if sel4.read_u64(scratch + 16) == ipc.status_ok then
+        fb_paddr := sel4.read_u64(scratch + 24)
+        fb_size := sel4.read_u64(scratch + 32)
+        fb_pages := (fb_size + 4095) / 4096
+        if fb_paddr <> 0 and fb_pages > 0 and fb_pages <= max_fb_pages then
+            if map_device_range(st, bi, fb_paddr, fb_pages, fb_vs, fb_vaddr) then
+                wtag := sel4.msg_info_new(0, 0, 0, 2)
+                sel4.syscall_raw(sel4.sys_call, fb_ep, wtag, ipc.op_write, 0, 0, 0, scratch)
+                ipc.console_write(ipc_buf, uart_ep, "[fbd.elf] isolated VideoCore Mailbox 1280x720x32 HDMI framebuffer online.\n")
+            end if
+        end if
+    end if
+
+    base_active = 5
+    first_seq_pid = 6
 end boot_drivers
 
 public banner_text: () -> (s: []u8) =
-    s = "  Signet (Raspberry Pi 4B / bcm2711): Minimal TCB + Slabs + gefs\n"
+    s = "  Signet (Raspberry Pi 4B / bcm2711): PL011 + EMMC2 + HDMI + gefs\n"
 end banner_text
 
 public ps_banner: () -> (s: []u8) =
@@ -148,5 +225,5 @@ public ps_banner: () -> (s: []u8) =
 end ps_banner
 
 public caps_header: () -> (s: []u8) =
-    s = "PID  Binary     State    CSpace & Slab (rpi4)\n  1  uartd.elf  running  BCM2711 PL011 0xFE201000 + IRQ 153\n  2  blkd.elf   running  256 KiB ramblk + sring\n  3  vfsd.elf   running  gefs CoW B-tree + sring + blk_ep\n  4  shell.elf  running  uart, vfs(RW/RO), procmgr, blk\n"
+    s = "PID  Binary     State    CSpace & Slab (rpi4)\n  1  uartd.elf  running  BCM2711 PL011 0xFE201000 + IRQ 153\n  2  blkd.elf   running  BCM2711 EMMC2 SDHCI 0xFE340000 + sring\n  3  fbd.elf    running  VideoCore Mailbox 0xFE00B000 (1280x720x32 HDMI)\n  4  vfsd.elf   running  gefs CoW B-tree + sring + blk_ep\n  5  shell.elf  running  uart, vfs(RW/RO), procmgr, blk\n"
 end caps_header

@@ -1,0 +1,490 @@
+--  Signet Isolated Hardware Driver: BCM2711 EMMC2 SDHCI 3.0 (`src/drivers/sdhci_bcm2711/blkd.ldn`).
+--
+--  Runs in its own isolated ARMv8 W^X VSpace on Raspberry Pi 4B with:
+--    - `0x31000000`: BCM2711 EMMC2 MMIO (`0xFE340000`, uncached Device-nGnRnE)
+--    - `0x32000000`: 256 KiB RAM fallback disk (used automatically if no `0xDA`
+--                    Signet MBR partition is found on the SD card, so Signet
+--                    NEVER overwrites MBR or FAT32 `kernel8.img`!)
+--    - `0x33000000`: 12 KiB shared `sring` VMO (exclusively with `vfsd.elf`)
+--
+--  Speaks the exact same Signet block + `sring` (`op_sring_kick`, badge `0x10`)
+--  protocol as `virtio_mmio_blk` and `virtio_pci_blk`.
+import signet/lib/sel4
+import signet/lib/ipc
+import signet/lib/sring
+
+emmc_vaddr: u64 = 0x31000000
+ram_disk_vaddr: u64 = 0x32000000
+ram_disk_sectors: u64 = 512 -- 256 KiB fallback RAM disk
+
+sring_vaddr: u64 = 0x33000000
+sring_data_vaddr: u64 = 0x33001000
+sring_data_limit: u64 = 8192
+
+-- BCM2711 EMMC2 SDHCI Register Offsets
+reg_blksizecnt: u64 = 0x04
+reg_arg1: u64 = 0x08
+reg_cmdtm: u64 = 0x0C
+reg_resp0: u64 = 0x10
+reg_data: u64 = 0x20
+reg_status: u64 = 0x24
+reg_control0: u64 = 0x28
+reg_control1: u64 = 0x2C
+reg_interrupt: u64 = 0x30
+reg_irpt_mask: u64 = 0x34
+reg_irpt_en: u64 = 0x38
+
+-- Interrupt status bits
+int_cmd_done: u32 = 0x00000001
+int_data_done: u32 = 0x00000002
+int_write_rdy: u32 = 0x00000010
+int_read_rdy: u32 = 0x00000020
+int_err_mask: u32 = 0xFFFF8000
+
+-- SDHCI CMDTM encodings (index << 24 | response/data flags)
+cmd_go_idle: u32 = 0x00000000       -- CMD0, no resp
+cmd_all_send_cid: u32 = 0x02010000  -- CMD2, R2 (136-bit)
+cmd_send_rca: u32 = 0x03020000      -- CMD3, R6 (48-bit)
+cmd_select_card: u32 = 0x07030000   -- CMD7, R1b (48-bit busy)
+cmd_send_if_cond: u32 = 0x08020000  -- CMD8, R7 (48-bit)
+cmd_set_blklen: u32 = 0x10020000    -- CMD16, R1 (48-bit)
+cmd_read_single: u32 = 0x11220010   -- CMD17, R1 + ISDATA + READ
+cmd_write_single: u32 = 0x18220000  -- CMD24, R1 + ISDATA + WRITE
+cmd_app_cmd: u32 = 0x37020000       -- CMD55, R1 (48-bit)
+acmd_sd_send_op: u32 = 0x29020000   -- ACMD41, R3 (48-bit)
+
+blk_sector_size: u64 = 512
+poll_limit: u64 = 2000000
+cap_ep: u64 = 1
+blk_badge_sring: u64 = 0x10
+stat_kind_device: u64 = 3
+mbr_signet_type: u8 = 0xDA -- Dedicated raw OS data partition (never touches FAT32!)
+
+-- Driver state stored inside `ipc_buf + 0x900`
+st_sd_ready: u64 = 0
+st_base_lba: u64 = 8
+st_max_secs: u64 = 16
+st_is_sdhc: u64 = 24
+mbr_buf_off: u64 = 0xA00 -- 512 B temporary MBR buffer inside `ipc_buf`
+
+sd_wait_cmd_ready: () -> (ok: bool) =
+    mut spins: u64 = 0
+    while spins < poll_limit do
+        if (sel4.mmio_read_u32(emmc_vaddr + reg_status) & u32(3)) == u32(0) then
+            ok = true
+            return
+        end if
+        spins = spins + 1
+    end while
+    ok = false
+end sd_wait_cmd_ready
+
+sd_cmd: (cmdtm: u32, arg: u32) -> (ok: bool, resp: u32) =
+    ok = false
+    resp = u32(0)
+    if not sd_wait_cmd_ready() then
+        return
+    end if
+    sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, u32(0xFFFFFFFF))
+    sel4.mmio_write_u32(emmc_vaddr + reg_arg1, arg)
+    sel4.mmio_write_u32(emmc_vaddr + reg_cmdtm, cmdtm)
+
+    mut spins: u64 = 0
+    while spins < poll_limit do
+        irpt := sel4.mmio_read_u32(emmc_vaddr + reg_interrupt)
+        if (irpt & int_err_mask) <> u32(0) then
+            sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, irpt)
+            return
+        end if
+        if (irpt & int_cmd_done) <> u32(0) then
+            sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, int_cmd_done)
+            resp = sel4.mmio_read_u32(emmc_vaddr + reg_resp0)
+            ok = true
+            return
+        end if
+        spins = spins + 1
+    end while
+end sd_cmd
+
+sd_set_clock: (div: u32) -> (ok: bool) =
+    mut c1 := sel4.mmio_read_u32(emmc_vaddr + reg_control1)
+    c1 = c1 & u32(0xFFFFFFFB) -- disable SD clock
+    sel4.mmio_write_u32(emmc_vaddr + reg_control1, c1)
+
+    -- Set divider (bits 15:8 = low 8 bits of divider, bits 7:6 = upper 2 bits)
+    div_lo := (div & u32(0xFF)) << u32(8)
+    div_hi := ((div >> u32(8)) & u32(0x03)) << u32(6)
+    c1 = (c1 & u32(0xFFFF003F)) | div_lo | div_hi | u32(0x000E0001) -- max timeout + internal clk enable
+    sel4.mmio_write_u32(emmc_vaddr + reg_control1, c1)
+
+    mut spins: u64 = 0
+    while spins < poll_limit do
+        if (sel4.mmio_read_u32(emmc_vaddr + reg_control1) & u32(2)) <> u32(0) then
+            sel4.mmio_write_u32(emmc_vaddr + reg_control1, sel4.mmio_read_u32(emmc_vaddr + reg_control1) | u32(4))
+            ok = true
+            return
+        end if
+        spins = spins + 1
+    end while
+    ok = false
+end sd_set_clock
+
+sd_read_sector: (lba: u64, is_sdhc: bool, dst: u64) -> (ok: bool) =
+    ok = false
+    mut addr_arg := u32(lba & 0xFFFFFFFF)
+    if not is_sdhc then
+        addr_arg = u32((lba * blk_sector_size) & 0xFFFFFFFF)
+    end if
+    sel4.mmio_write_u32(emmc_vaddr + reg_blksizecnt, u32(0x00010200)) -- 1 block x 512 B
+    (ok: cmd_ok, resp: _resp) := sd_cmd(cmd_read_single, addr_arg)
+    _ = _resp
+    if not cmd_ok then
+        return
+    end if
+
+    -- Wait for READ_RDY
+    mut spins: u64 = 0
+    mut rdy := false
+    while spins < poll_limit and not rdy do
+        irpt := sel4.mmio_read_u32(emmc_vaddr + reg_interrupt)
+        if (irpt & int_err_mask) <> u32(0) then
+            sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, irpt)
+            return
+        end if
+        if (irpt & int_read_rdy) <> u32(0) then
+            sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, int_read_rdy)
+            rdy = true
+        else
+            spins = spins + 1
+        end if
+    end while
+    if not rdy then
+        return
+    end if
+
+    -- Transfer 128 x 32-bit words (512 bytes) via PIO
+    mut w: u64 = 0
+    while w < 128 do
+        word := sel4.mmio_read_u32(emmc_vaddr + reg_data)
+        sel4.write_u32(dst + (w * 4), u64(word))
+        w = w + 1
+    end while
+
+    -- Wait for DATA_DONE
+    spins = 0
+    while spins < poll_limit do
+        irpt := sel4.mmio_read_u32(emmc_vaddr + reg_interrupt)
+        if (irpt & int_err_mask) <> u32(0) then
+            sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, irpt)
+            return
+        end if
+        if (irpt & int_data_done) <> u32(0) then
+            sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, int_data_done)
+            ok = true
+            return
+        end if
+        spins = spins + 1
+    end while
+end sd_read_sector
+
+sd_write_sector: (lba: u64, is_sdhc: bool, src: u64) -> (ok: bool) =
+    ok = false
+    mut addr_arg := u32(lba & 0xFFFFFFFF)
+    if not is_sdhc then
+        addr_arg = u32((lba * blk_sector_size) & 0xFFFFFFFF)
+    end if
+    sel4.mmio_write_u32(emmc_vaddr + reg_blksizecnt, u32(0x00010200))
+    (ok: cmd_ok, resp: _resp) := sd_cmd(cmd_write_single, addr_arg)
+    _ = _resp
+    if not cmd_ok then
+        return
+    end if
+
+    mut spins: u64 = 0
+    mut rdy := false
+    while spins < poll_limit and not rdy do
+        irpt := sel4.mmio_read_u32(emmc_vaddr + reg_interrupt)
+        if (irpt & int_err_mask) <> u32(0) then
+            sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, irpt)
+            return
+        end if
+        if (irpt & int_write_rdy) <> u32(0) then
+            sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, int_write_rdy)
+            rdy = true
+        else
+            spins = spins + 1
+        end if
+    end while
+    if not rdy then
+        return
+    end if
+
+    mut w: u64 = 0
+    while w < 128 do
+        word := u32(sel4.read_u32(src + (w * 4)) & 0xFFFFFFFF)
+        sel4.mmio_write_u32(emmc_vaddr + reg_data, word)
+        w = w + 1
+    end while
+
+    spins = 0
+    while spins < poll_limit do
+        irpt := sel4.mmio_read_u32(emmc_vaddr + reg_interrupt)
+        if (irpt & int_err_mask) <> u32(0) then
+            sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, irpt)
+            return
+        end if
+        if (irpt & int_data_done) <> u32(0) then
+            sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, int_data_done)
+            ok = true
+            return
+        end if
+        spins = spins + 1
+    end while
+end sd_write_sector
+
+sd_init_and_find_partition: (ipc_buf: u64, st: u64) -> none =
+    sel4.write_u64(st + st_sd_ready, 0)
+    sel4.write_u64(st + st_base_lba, 0)
+    sel4.write_u64(st + st_max_secs, ram_disk_sectors)
+    sel4.write_u64(st + st_is_sdhc, 1)
+
+    -- Reset SDHCI host controller (SRST_HC = bit 24)
+    sel4.mmio_write_u32(emmc_vaddr + reg_control0, u32(0))
+    sel4.mmio_write_u32(emmc_vaddr + reg_control1, u32(0x01000000))
+    mut spins: u64 = 0
+    while spins < poll_limit and (sel4.mmio_read_u32(emmc_vaddr + reg_control1) & u32(0x01000000)) <> u32(0) do
+        spins = spins + 1
+    end while
+    if (sel4.mmio_read_u32(emmc_vaddr + reg_control1) & u32(0x01000000)) <> u32(0) then
+        return
+    end if
+
+    -- Enable 3.3V bus power (SD Bus Power = bit 8, 3.3V = 0x7 << 9) and latch all interrupt status flags
+    sel4.mmio_write_u32(emmc_vaddr + reg_control0, u32(0x00000F00))
+    sel4.mmio_write_u32(emmc_vaddr + reg_irpt_en, u32(0))
+    sel4.mmio_write_u32(emmc_vaddr + reg_irpt_mask, u32(0xFFFFFFFF))
+    if not sd_set_clock(u32(125)) then -- ~400 kHz init clock (100 MHz / (2*125))
+        return
+    end if
+
+    -- CMD0 -> CMD8 -> ACMD41 loop -> CMD2 -> CMD3 -> CMD7 -> CMD16
+    (ok: ok0, resp: _r0) := sd_cmd(cmd_go_idle, u32(0))
+    _ = _r0
+    if not ok0 then
+        return
+    end if
+    (ok: ok8, resp: r8) := sd_cmd(cmd_send_if_cond, u32(0x000001AA))
+    if not ok8 or (r8 & u32(0xFFF)) <> u32(0x1AA) then
+        return
+    end if
+
+    mut ocr: u32 = u32(0)
+    mut tries: u64 = 0
+    while tries < 2000 and (ocr & u32(0x80000000)) == u32(0) do
+        (ok: ok55, resp: _r55) := sd_cmd(cmd_app_cmd, u32(0))
+        _ = _r55
+        if not ok55 then
+            return
+        end if
+        (ok: ok41, resp: r41) := sd_cmd(acmd_sd_send_op, u32(0x40FF8000))
+        if not ok41 then
+            return
+        end if
+        ocr = r41
+        tries = tries + 1
+    end while
+    if (ocr & u32(0x80000000)) == u32(0) then
+        return
+    end if
+    is_sdhc := (ocr & u32(0x40000000)) <> u32(0)
+
+    (ok: ok2, resp: _r2) := sd_cmd(cmd_all_send_cid, u32(0))
+    _ = _r2
+    if not ok2 then
+        return
+    end if
+    (ok: ok3, resp: rca_resp) := sd_cmd(cmd_send_rca, u32(0))
+    if not ok3 then
+        return
+    end if
+    rca := rca_resp & u32(0xFFFF0000)
+    (ok: ok7, resp: _r7) := sd_cmd(cmd_select_card, rca)
+    _ = _r7
+    if not ok7 then
+        return
+    end if
+    (ok: ok16, resp: _r16) := sd_cmd(cmd_set_blklen, u32(512))
+    _ = _r16
+    if not ok16 then
+        return
+    end if
+    _ = sd_set_clock(u32(2)) -- ~25 MHz operational clock
+
+    -- Read MBR sector 0 and look for a dedicated Signet partition (type `0xDA`)
+    mbr := ipc_buf + mbr_buf_off
+    if not sd_read_sector(0, is_sdhc, mbr) then
+        return
+    end if
+    if sel4.read_u8(mbr + 510) <> u8(0x55) or sel4.read_u8(mbr + 511) <> u8(0xAA) then
+        return
+    end if
+    mut p: u64 = 0
+    while p < 4 do
+        ent := mbr + 446 + (p * 16)
+        ptype := sel4.read_u8(ent + 4)
+        lba := u64(sel4.read_u8(ent + 8)) | (u64(sel4.read_u8(ent + 9)) << 8) | (u64(sel4.read_u8(ent + 10)) << 16) | (u64(sel4.read_u8(ent + 11)) << 24)
+        secs := u64(sel4.read_u8(ent + 12)) | (u64(sel4.read_u8(ent + 13)) << 8) | (u64(sel4.read_u8(ent + 14)) << 16) | (u64(sel4.read_u8(ent + 15)) << 24)
+        if ptype == mbr_signet_type and lba >= 2048 and secs >= 256 then
+            sel4.write_u64(st + st_sd_ready, 1)
+            sel4.write_u64(st + st_base_lba, lba)
+            sel4.write_u64(st + st_max_secs, secs)
+            if is_sdhc then
+                sel4.write_u64(st + st_is_sdhc, 1)
+            else
+                sel4.write_u64(st + st_is_sdhc, 0)
+            end if
+            return
+        end if
+        p = p + 1
+    end while
+end sd_init_and_find_partition
+
+copy_bytes: (dst: u64, src: u64, n: u64) -> none =
+    mut i: u64 = 0
+    while i < n do
+        sel4.write_u8(dst + i, sel4.read_u8(src + i))
+        i = i + 1
+    end while
+end copy_bytes
+
+blk_io_sector: (st: u64, sector: u64, is_write: bool, buf: u64) -> (ok: bool) =
+    max_s := sel4.read_u64(st + st_max_secs)
+    if sector >= max_s then
+        ok = false
+        return
+    end if
+    if sel4.read_u64(st + st_sd_ready) <> 0 then
+        lba := sel4.read_u64(st + st_base_lba) + sector
+        is_sdhc := sel4.read_u64(st + st_is_sdhc) <> 0
+        if is_write then
+            ok = sd_write_sector(lba, is_sdhc, buf)
+        else
+            ok = sd_read_sector(lba, is_sdhc, buf)
+        end if
+    else
+        sec_addr := ram_disk_vaddr + (sector * blk_sector_size)
+        if is_write then
+            copy_bytes(sec_addr, buf, blk_sector_size)
+        else
+            copy_bytes(buf, sec_addr, blk_sector_size)
+        end if
+        ok = true
+    end if
+end blk_io_sector
+
+link(symbol: "app_main")
+public app_main: (ipc_buf: u64) -> none =
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    payload := ipc_buf + ipc.payload_offset
+    st := ipc_buf + 0x900
+
+    sd_init_and_find_partition(ipc_buf, st)
+
+    sel4.syscall_raw(sel4.sys_recv, cap_ep, 0, 0, 0, 0, 0, scratch)
+    while true do
+        badge := sel4.read_u64(scratch + 0)
+        recv_bytes := ipc.recv_payload_bytes(sel4.read_u64(scratch + 8))
+        op := sel4.read_u64(scratch + 16)
+        arg1 := sel4.read_u64(scratch + 24)
+        arg2 := sel4.read_u64(scratch + 32)
+
+        mut rep_st: u64 = ipc.status_invalid_op
+        mut rep_mr1: u64 = 0
+        mut rep_mr2: u64 = 0
+        mut rep_len: u64 = 2
+
+        if op == ipc.op_sring_kick then
+            if (badge & blk_badge_sring) == 0 then
+                rep_st = ipc.status_perm_denied
+            else
+                mut completed: u64 = 0
+                mut kicks: u64 = 0
+                while sring.sq_has_work(sring_vaddr) do
+                    sqe := sring.sq_peek(sring_vaddr)
+                    sop := sel4.read_u32(sqe + 0)
+                    ssec := sel4.read_u64(sqe + 8)
+                    sboff := sel4.read_u32(sqe + 16)
+                    slen := sel4.read_u32(sqe + 20)
+                    sudata := sel4.read_u64(sqe + 24)
+                    sring.sq_consume(sring_vaddr)
+
+                    if slen <= blk_sector_size and (sboff + blk_sector_size) <= sring_data_limit and (sop == ipc.op_read or sop == ipc.op_write) then
+                        io_ok := blk_io_sector(st, ssec, sop == ipc.op_write, sring_data_vaddr + sboff)
+                        if io_ok then
+                            _ = sring.cq_push(sring_vaddr, ipc.status_ok, blk_sector_size, sudata)
+                            kicks = kicks + 1
+                        else
+                            _ = sring.cq_push(sring_vaddr, ipc.status_io_err, 0, sudata)
+                        end if
+                    else
+                        _ = sring.cq_push(sring_vaddr, ipc.status_invalid_op, 0, sudata)
+                    end if
+                    completed = completed + 1
+                end while
+                rep_st = ipc.status_ok
+                rep_mr1 = completed
+                rep_mr2 = kicks
+                rep_len = 3
+            end if
+        end if
+
+        if op == ipc.op_read then
+            if blk_io_sector(st, arg1, false, payload) then
+                mut n: u64 = arg2
+                if n > blk_sector_size then
+                    n = blk_sector_size
+                end if
+                rep_st = ipc.status_ok
+                rep_mr1 = n
+                rep_len = ipc.inline_msg_len(n)
+            else
+                rep_st = ipc.status_io_err
+            end if
+        end if
+
+        if op == ipc.op_write then
+            mut n: u64 = arg2
+            if n > recv_bytes then
+                n = recv_bytes
+            end if
+            if n > blk_sector_size then
+                n = blk_sector_size
+            end if
+            mut pad: u64 = n
+            while pad < blk_sector_size do
+                sel4.write_u8(payload + pad, u8(0))
+                pad = pad + 1
+            end while
+            if blk_io_sector(st, arg1, true, payload) then
+                rep_st = ipc.status_ok
+                rep_mr1 = n
+            else
+                rep_st = ipc.status_io_err
+            end if
+        end if
+
+        if op == ipc.op_stat then
+            rep_st = ipc.status_ok
+            rep_mr1 = stat_kind_device
+            rep_mr2 = sel4.read_u64(st + st_sd_ready) -- 1 = SD card 0xDA partition, 0 = RAM fallback
+            rep_len = 3
+        end if
+
+        rep_tag := sel4.msg_info_new(0, 0, 0, rep_len)
+        sel4.syscall_raw(sel4.sys_reply_recv, cap_ep, rep_tag, rep_st, rep_mr1, rep_mr2, 0, scratch)
+    end while
+end app_main
+
+public main: () -> (code: i32) =
+    code = 0
+end main

@@ -16,7 +16,7 @@ BUILD_DIR := build/$(ARCH)-$(BOARD)
 DISK_IMG  := build/disk.img
 
 ifeq ($(ARCH),$(HOST_ARCH))
-CMAKE_CC_ARGS := -DCMAKE_C_COMPILER=gcc -DCMAKE_ASM_COMPILER=gcc
+CMAKE_CC_ARGS := -DCROSS_COMPILER_PREFIX= -DCMAKE_C_COMPILER=gcc -DCMAKE_ASM_COMPILER=gcc
 else
 CMAKE_CC_ARGS := -DCROSS_COMPILER_PREFIX=$(ARCH)-unknown-linux-gnu- -DCMAKE_C_COMPILER=$(ARCH)-unknown-linux-gnu-gcc -DCMAKE_ASM_COMPILER=$(ARCH)-unknown-linux-gnu-gcc
 endif
