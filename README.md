@@ -2,7 +2,7 @@
 
 **Signet** is a capability-native, self-hosting `aarch64` and `x86_64` operating system written in pure freestanding **Landin** atop the **seL4** microkernel.
 
-Every driver, filesystem, and userland application runs in its own hardware-isolated seL4 VSpace with strict **W^X** enforcement, an attenuated CSpace minted exclusively from its declarative ELF64 `.signet.caps` (`PT_SIGNET_CAPS = 0x6553474E`) manifest, and zero ambient authority.
+Every driver, filesystem, and userland application runs in its own hardware-isolated seL4 VSpace (with hardware **W^X** on `aarch64`, and ELF-level W^X + read-only `.text` on `x86_64`), an attenuated CSpace minted exclusively from its declarative ELF64 `.signet.caps` (`PT_SIGNET_CAPS = 0x6553474E`) manifest, and zero ambient authority.
 
 ---
 

@@ -260,7 +260,10 @@ public app_main: (ipc_buf: u64) -> none =
                             put_u64_le(tx + 11, 0)
                             put_u32_le(tx + 19, 1024)
                             if p9_rpc(ipc_buf, io_base, dma_paddr, 23) == p9_rreaddir then
-                                dbytes := get_u32_le(rx + 7)
+                                mut dbytes := get_u32_le(rx + 7)
+                                if dbytes > (dma_rx_cap - 11) then
+                                    dbytes = dma_rx_cap - 11
+                                end if
                                 mut pos: u64 = 0
                                 mut out_pos: u64 = 0
                                 while (pos + 24) <= dbytes and out_pos < 860 do

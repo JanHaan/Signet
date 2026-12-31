@@ -538,25 +538,27 @@ public procmgr_run: (st: u64, procmgr_ep: u64, uart_ep: u64, vfs_ep: u64, hello_
             pid_slot := badge & badge_pid_mask
             if pid_slot > 0 and pid_slot <= max_dyn_procs then
                 pe := proc_entry(pid_slot)
-                is_fault := (badge & badge_fault_flag) <> 0
-                reap_proc(st, pid_slot)
-                mut wait_st: u64 = ipc.status_ok
-                if is_fault then
-                    ipc.console_write(ipc_buf, uart_ep, "[procmgr] child faulted -> 256 KiB slab revoked cleanly\n")
-                    wait_st = ipc.status_io_err
-                end if
-                wslot := sel4.read_u64(pe + pe_waiter_slot)
-                if wslot <> 0 then
-                    sel4.write_u64(pe + pe_waiter_slot, 0)
-                    sel4.write_u64(pe + pe_state, proc_state_free)
-                    wtag := sel4.msg_info_new(0, 0, 0, 1)
-                    sel4.syscall_raw(sel4.sys_send, wslot, wtag, wait_st, 0, 0, 0, scratch)
-                    free_slot(st, wslot)
-                else
+                if sel4.read_u64(pe + pe_state) == proc_state_running then
+                    is_fault := (badge & badge_fault_flag) <> 0
+                    reap_proc(st, pid_slot)
+                    mut wait_st: u64 = ipc.status_ok
                     if is_fault then
-                        sel4.write_u64(pe + pe_state, proc_state_faulted)
+                        ipc.console_write(ipc_buf, uart_ep, "[procmgr] child faulted -> 256 KiB slab revoked cleanly\n")
+                        wait_st = ipc.status_io_err
+                    end if
+                    wslot := sel4.read_u64(pe + pe_waiter_slot)
+                    if wslot <> 0 then
+                        sel4.write_u64(pe + pe_waiter_slot, 0)
+                        sel4.write_u64(pe + pe_state, proc_state_free)
+                        wtag := sel4.msg_info_new(0, 0, 0, 1)
+                        sel4.syscall_raw(sel4.sys_send, wslot, wtag, wait_st, 0, 0, 0, scratch)
+                        free_slot(st, wslot)
                     else
-                        sel4.write_u64(pe + pe_state, proc_state_exited)
+                        if is_fault then
+                            sel4.write_u64(pe + pe_state, proc_state_faulted)
+                        else
+                            sel4.write_u64(pe + pe_state, proc_state_exited)
+                        end if
                     end if
                 end if
             end if
@@ -565,7 +567,7 @@ public procmgr_run: (st: u64, procmgr_ep: u64, uart_ep: u64, vfs_ep: u64, hello_
             arg1 := sel4.read_u64(scratch + 24)
             arg2 := sel4.read_u64(scratch + 32)
 
-            if op == ipc.op_wait and arg1 > 0 and arg1 <= max_dyn_procs and sel4.read_u64(proc_entry(arg1) + pe_state) == proc_state_running then
+            if op == ipc.op_wait and arg1 > 0 and arg1 <= max_dyn_procs and sel4.read_u64(proc_entry(arg1) + pe_state) == proc_state_running and sel4.read_u64(proc_entry(arg1) + pe_waiter_slot) == 0 then
                 wslot := alloc_slot(st)
                 check_err("save_waiter", sel4.cnode_save_caller(ipc_buf, sel4.cap_init_cnode, wslot, sel4.cspace_depth_root))
                 sel4.write_u64(proc_entry(arg1) + pe_waiter_slot, wslot)
@@ -621,6 +623,9 @@ public procmgr_run: (st: u64, procmgr_ep: u64, uart_ep: u64, vfs_ep: u64, hello_
                     if pid_slot > 0 and pid_slot <= max_dyn_procs then
                         pe := proc_entry(pid_slot)
                         pst := sel4.read_u64(pe + pe_state)
+                        if pst == proc_state_running then
+                            rep_st = ipc.status_would_block
+                        end if
                         if pst == proc_state_exited then
                             sel4.write_u64(pe + pe_state, proc_state_free)
                             rep_st = ipc.status_ok

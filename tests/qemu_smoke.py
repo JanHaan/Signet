@@ -43,7 +43,29 @@ def qemu_cmd(arch: str, disk_path: str) -> list[str]:
     raise ValueError(f"Unsupported arch: {arch}")
 
 
-def run_boot(arch: str, disk_path: str, commands: list[str], verbose: bool = False) -> str:
+def strip_echo(cmd: str, raw_out: str) -> str:
+    """Strip the echoed command line and trailing 'signet>' prompt."""
+    clean = raw_out.replace("\r\n", "\n").replace("\r", "\n")
+    idx = clean.find(cmd)
+    if idx != -1:
+        nl = clean.find("\n", idx + len(cmd))
+        clean = clean[nl + 1:] if nl != -1 else ""
+    if clean.rstrip().endswith("signet>"):
+        clean = clean.rstrip()[:-len("signet>")]
+    return clean.strip()
+
+
+def check_no_kernel_errors(text: str, ctx: str) -> None:
+    for bad in ("[ERR]", "Caught cap fault", "trap:"):
+        if bad in text:
+            raise AssertionError(
+                f"[{ctx}] unexpected error marker {bad!r} in output:\n{text[-2000:]}"
+            )
+
+
+def run_boot(
+    arch: str, disk_path: str, commands: list[str], verbose: bool = False
+) -> tuple[str, list[tuple[str, str]]]:
     master, slave = pty.openpty()
     proc = subprocess.Popen(
         qemu_cmd(arch, disk_path),
@@ -54,11 +76,8 @@ def run_boot(arch: str, disk_path: str, commands: list[str], verbose: bool = Fal
     )
     os.close(slave)
 
-    buf = b""
-    transcript = b""
-
-    def wait_prompt(timeout: float = 15.0) -> None:
-        nonlocal buf, transcript
+    def read_until_prompt(timeout: float = 15.0) -> str:
+        buf = b""
         deadline = time.time() + timeout
         while time.time() < deadline:
             r, _, _ = select.select([master], [], [], 0.2)
@@ -73,21 +92,24 @@ def run_boot(arch: str, disk_path: str, commands: list[str], verbose: bool = Fal
                     sys.stdout.buffer.write(chunk)
                     sys.stdout.buffer.flush()
                 buf += chunk
-                transcript += chunk
                 if b"signet>" in buf:
-                    buf = b""
-                    return
+                    return buf.decode("utf-8", "replace")
         raise TimeoutError(
             f"[{arch}] timed out waiting for 'signet>' prompt.\n"
-            f"--- last output ---\n{transcript[-2000:].decode('utf-8', 'replace')}"
+            f"--- last output ---\n{buf[-2000:].decode('utf-8', 'replace')}"
         )
 
     try:
-        wait_prompt(20.0)
+        boot_log = read_until_prompt(20.0)
+        check_no_kernel_errors(boot_log, f"{arch}/boot")
+        results: list[tuple[str, str]] = []
         for cmd in commands:
             os.write(master, (cmd + "\r").encode("utf-8"))
-            wait_prompt(15.0)
-        return transcript.decode("utf-8", "replace")
+            raw = read_until_prompt(15.0)
+            out = strip_echo(cmd, raw)
+            check_no_kernel_errors(out, f"{arch}/{cmd}")
+            results.append((cmd, out))
+        return boot_log, results
     finally:
         proc.terminate()
         try:
@@ -100,14 +122,13 @@ def run_boot(arch: str, disk_path: str, commands: list[str], verbose: bool = Fal
 def assert_in(haystack: str, needle: str, ctx: str) -> None:
     if needle not in haystack:
         raise AssertionError(
-            f"[{ctx}] expected {needle!r} in output.\n"
-            f"--- tail ---\n{haystack[-2000:]}"
+            f"[{ctx}] expected {needle!r} in command output.\n--- output ---\n{haystack}"
         )
 
 
 def test_arch(arch: str, disk_path: str, verbose: bool = False) -> None:
     print(f"==> [{arch}] Boot 1: services, capability attenuation, gefs CoW, snapshots, GC, slabs, 9P /host")
-    out1 = run_boot(
+    _, res1 = run_boot(
         arch,
         disk_path,
         [
@@ -133,19 +154,22 @@ def test_arch(arch: str, disk_path: str, verbose: bool = False) -> None:
         ],
         verbose=verbose,
     )
+    # Validate every command's own echo-stripped output individually
     for svc in ("uartd.elf", "blkd.elf", "9pd.elf", "vfsd.elf", "shell.elf"):
-        assert_in(out1, svc, f"{arch}/caps")
-    assert_in(out1, "ERR_PERM_DENIED", f"{arch}/ro-write")
-    assert_in(out1, "signet_test_ok", f"{arch}/gefs-rw-rollback")
-    assert_in(out1, "landin", f"{arch}/kxattr")
-    assert_in(out1, "snapshot ok", f"{arch}/ksnap")
-    assert_in(out1, "Hello from Signet!", f"{arch}/procmgr-bg")
-    assert_in(out1, "Slabs revoked (100%): 1", f"{arch}/slab-revoke")
-    assert_in(out1, "README.md", f"{arch}/host-ls")
-    assert_in(out1, "HOST_ARCH", f"{arch}/cp-host-to-gefs")
+        assert_in(res1[0][1], svc, f"{arch}/caps")
+    assert_in(res1[1][1], "ERR_PERM_DENIED", f"{arch}/ro-write")
+    assert_in(res1[4][1], "signet_test_ok", f"{arch}/cat-initial")
+    assert_in(res1[6][1], "landin", f"{arch}/xattr-get")
+    assert_in(res1[7][1], "snapshot ok", f"{arch}/snap")
+    assert_in(res1[9][1], "signet_test_ok", f"{arch}/snap-cat-isolation")
+    assert_in(res1[11][1], "signet_test_ok", f"{arch}/cat-after-rollback")
+    assert_in(res1[13][1], "Hello from Signet!", f"{arch}/procmgr-bg")
+    assert_in(res1[15][1], "Slabs revoked (100%): 1", f"{arch}/slab-revoke")
+    assert_in(res1[16][1], "README.md", f"{arch}/host-ls")
+    assert_in(res1[18][1], "HOST_ARCH", f"{arch}/cp-host-to-gefs")
 
     print(f"==> [{arch}] Boot 2: cold-reboot gefs persistence verification")
-    out2 = run_boot(
+    _, res2 = run_boot(
         arch,
         disk_path,
         [
@@ -156,16 +180,16 @@ def test_arch(arch: str, disk_path: str, verbose: bool = False) -> None:
         ],
         verbose=verbose,
     )
-    assert_in(out2, "signet_test_ok", f"{arch}/reboot-cat")
-    assert_in(out2, "landin", f"{arch}/reboot-xattr")
-    assert_in(out2, "v1", f"{arch}/reboot-snap")
-    assert_in(out2, "HOST_ARCH", f"{arch}/reboot-multiblock")
+    assert_in(res2[0][1], "signet_test_ok", f"{arch}/reboot-cat")
+    assert_in(res2[1][1], "landin", f"{arch}/reboot-xattr")
+    assert_in(res2[2][1], "v1", f"{arch}/reboot-snap")
+    assert_in(res2[3][1], "HOST_ARCH", f"{arch}/reboot-multiblock")
     print(f"  [PASS] {arch}")
 
 
 def test_cross_arch(disk_path: str, verbose: bool = False) -> None:
     print("==> [cross-arch] Mounting aarch64-written gefs disk on x86_64")
-    out = run_boot(
+    _, res = run_boot(
         "x86_64",
         disk_path,
         [
@@ -176,10 +200,10 @@ def test_cross_arch(disk_path: str, verbose: bool = False) -> None:
         ],
         verbose=verbose,
     )
-    assert_in(out, "signet_test_ok", "cross-arch/cat")
-    assert_in(out, "landin", "cross-arch/xattr")
-    assert_in(out, "v1", "cross-arch/snap")
-    assert_in(out, "HOST_ARCH", "cross-arch/multiblock")
+    assert_in(res[0][1], "signet_test_ok", "cross-arch/cat")
+    assert_in(res[1][1], "landin", "cross-arch/xattr")
+    assert_in(res[2][1], "v1", "cross-arch/snap")
+    assert_in(res[3][1], "HOST_ARCH", "cross-arch/multiblock")
     print("  [PASS] cross-arch (aarch64 -> x86_64)")
 
 

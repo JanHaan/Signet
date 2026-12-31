@@ -42,7 +42,7 @@ dma_off_iobase: u64 = 0x3F08 -- VirtIO-PCI BAR0 I/O port base
 dma_off_qsize: u64 = 0x3F10  -- hardware-reported queue size (cached)
 dma_off_avail: u64 = 0x3F18  -- computed avail ring offset
 dma_off_used: u64 = 0x3F20   -- computed used ring offset (4 KiB aligned)
-dma_off_next_desc: u64 = 0x3F28
+dma_off_has_irq: u64 = 0x3F28
 dma_off_flush_ok: u64 = 0x3F30
 
 cap_ep: u64 = 1
@@ -84,7 +84,6 @@ virtio_pci_init: (ipc_buf: u64, io_base: u64, dma_paddr: u64) -> (ok: bool) =
     sel4.write_u64(blk_dma_vaddr + dma_off_qsize, qsize)
     sel4.write_u64(blk_dma_vaddr + dma_off_avail, avail_off)
     sel4.write_u64(blk_dma_vaddr + dma_off_used, used_off)
-    sel4.write_u64(blk_dma_vaddr + dma_off_next_desc, 0)
 
     -- Zero descriptor, avail, and used ring pages (first 12 KiB)
     mut z: u64 = 0
@@ -119,7 +118,8 @@ virtio_pci_submit_batch: (ipc_buf: u64, io_base: u64, count: u64) -> (ok: bool) 
     sel4.dsb_sy()
     _ = sel4.x86_ioport_out16(ipc_buf, cap_ioport, io_base + vpci_reg_q_notify, u16(0))
 
-    -- Wait for completion: IRQ-driven if `cap_irq_ntfn` is bound, else bounded poll
+    -- Wait for completion: IRQ-driven if `has_irq` is set, else bounded poll
+    has_irq := sel4.read_u64(blk_dma_vaddr + dma_off_has_irq) <> 0
     mut spins: u64 = 0
     mut done := false
     while not done and spins < virtio_poll_limit do
@@ -127,14 +127,19 @@ virtio_pci_submit_batch: (ipc_buf: u64, io_base: u64, count: u64) -> (ok: bool) 
         if ((cur_used -% prev_used) & 0xFFFF) >= count then
             done = true
         else
-            sel4.syscall_raw(sel4.sys_recv, cap_irq_ntfn, 0, 0, 0, 0, 0, ipc_buf + sel4.ipc_scratch_offset)
-            _ = sel4.x86_ioport_in8(ipc_buf, cap_ioport, io_base + vpci_reg_isr)
-            _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
+            if has_irq then
+                sel4.syscall_raw(sel4.sys_recv, cap_irq_ntfn, 0, 0, 0, 0, 0, ipc_buf + sel4.ipc_scratch_offset)
+                _ = sel4.x86_ioport_in8(ipc_buf, cap_ioport, io_base + vpci_reg_isr)
+                _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
+            end if
+            sel4.dsb_sy()
             spins = spins + 1
         end if
     end while
     _ = sel4.x86_ioport_in8(ipc_buf, cap_ioport, io_base + vpci_reg_isr)
-    _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
+    if has_irq then
+        _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
+    end if
     sel4.dsb_sy()
     cur_fin := sel4.read_u16(blk_dma_vaddr + used_off + 2)
     ok = ((cur_fin -% prev_used) & 0xFFFF) >= count
@@ -222,9 +227,10 @@ virtio_pci_io: (ipc_buf: u64, io_base: u64, dma_paddr: u64, sector: u64, is_writ
     end if
 end virtio_pci_io
 
-drain_sring: (ipc_buf: u64, io_base: u64, dma_paddr: u64, do_flush: bool) -> (ok: bool, processed: u64) =
+drain_sring: (ipc_buf: u64, io_base: u64, dma_paddr: u64, do_flush: bool) -> (ok: bool, processed: u64, kicks: u64) =
     ok = true
     processed = 0
+    kicks = 0
     while sring.sq_has_work(sring_vaddr) do
         mut bcnt: u64 = 0
         while bcnt < virtio_max_batch and sring.sq_has_work(sring_vaddr) do
@@ -260,6 +266,7 @@ drain_sring: (ipc_buf: u64, io_base: u64, dma_paddr: u64, do_flush: bool) -> (ok
         end while
 
         if bcnt > 0 then
+            kicks = kicks + 1
             batch_ok := virtio_pci_submit_batch(ipc_buf, io_base, bcnt)
             mut k: u64 = 0
             while k < bcnt do
@@ -309,11 +316,14 @@ public app_main: (ipc_buf: u64) -> none =
     dma_paddr := sel4.read_u64(blk_dma_vaddr + dma_off_paddr)
     io_base := sel4.read_u64(blk_dma_vaddr + dma_off_iobase)
 
+    has_irq := sel4.read_u64(blk_dma_vaddr + dma_off_has_irq) <> 0
     mut ready := false
     if io_base <> 0 and dma_paddr <> 0 then
         ready = virtio_pci_init(ipc_buf, io_base, dma_paddr)
     end if
-    _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
+    if has_irq then
+        _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
+    end if
 
     while true do
         sel4.syscall_raw(sel4.sys_recv, cap_ep, 0, 0, 0, 0, 0, scratch)
@@ -328,6 +338,7 @@ public app_main: (ipc_buf: u64) -> none =
 
         mut rep_st: u64 = ipc.status_invalid_op
         mut rep_mr1: u64 = 0
+        mut rep_mr2: u64 = 0
         mut rep_len: u64 = 2
 
         if op == ipc.op_sring_kick then
@@ -335,8 +346,10 @@ public app_main: (ipc_buf: u64) -> none =
                 rep_st = ipc.status_perm_denied
             else
                 if ready then
-                    (ok, processed) := drain_sring(ipc_buf, io_base, dma_paddr, arg2 == 1)
+                    (ok, processed, kicks) := drain_sring(ipc_buf, io_base, dma_paddr, arg2 == 1)
                     rep_mr1 = processed
+                    rep_mr2 = kicks
+                    rep_len = 3
                     if ok then
                         rep_st = ipc.status_ok
                     else
@@ -398,7 +411,7 @@ public app_main: (ipc_buf: u64) -> none =
 
         if saved_ok then
             rtag := sel4.msg_info_new(0, 0, 0, rep_len)
-            sel4.syscall_raw(sel4.sys_send, cap_reply_slot, rtag, rep_st, rep_mr1, 0, 0, scratch)
+            sel4.syscall_raw(sel4.sys_send, cap_reply_slot, rtag, rep_st, rep_mr1, rep_mr2, 0, scratch)
         end if
     end while
 end app_main

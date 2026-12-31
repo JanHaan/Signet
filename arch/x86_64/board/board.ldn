@@ -86,8 +86,9 @@ pci_write32: (ipc_buf: u64, pci_cap: u64, dev: u64, reg: u64, val: u32) -> none 
     _ = sel4.x86_ioport_out32(ipc_buf, pci_cap, pci_cfg_data, val)
 end pci_write32
 
-find_virtio_pci: (ipc_buf: u64, pci_cap: u64, dev_legacy: u64, dev_modern: u64) -> (io_base: u64, irq_pin: u64) =
+find_virtio_pci: (ipc_buf: u64, pci_cap: u64, dev_legacy: u64, dev_modern: u64) -> (io_base: u64, io_size: u64, irq_pin: u64) =
     io_base = 0
+    io_size = 0
     irq_pin = 0
     mut dev: u64 = 0
     while dev < 32 do
@@ -98,7 +99,18 @@ find_virtio_pci: (ipc_buf: u64, pci_cap: u64, dev_legacy: u64, dev_modern: u64) 
             bar0 := pci_read32(ipc_buf, pci_cap, dev, 0x10)
             if (bar0 & u32(1)) <> u32(0) then
                 io_base = u64(bar0 & u32(0xFFFFFFFC))
-                cmd := pci_read32(ipc_buf, pci_cap, dev, 0x04)
+                -- Probe exact BAR0 I/O port window size (disable decode not required on QEMU, restore immediately)
+                pci_write32(ipc_buf, pci_cap, dev, 0x10, u32(0xFFFFFFFF))
+                mask := u64(pci_read32(ipc_buf, pci_cap, dev, 0x10)) & 0xFFFC
+                pci_write32(ipc_buf, pci_cap, dev, 0x10, bar0)
+                sz := ((0x10000 -% mask) & 0xFFFF)
+                if sz >= 16 and sz <= 256 then
+                    io_size = sz
+                else
+                    io_size = 32
+                end if
+                -- Write Command low 16 bits with upper Status bits zeroed (avoid clearing W1C Status bits)
+                cmd := pci_read32(ipc_buf, pci_cap, dev, 0x04) & u32(0xFFFF)
                 pci_write32(ipc_buf, pci_cap, dev, 0x04, cmd | u32(0x05)) -- I/O + Bus Master
                 intr := pci_read32(ipc_buf, pci_cap, dev, 0x3C)
                 irq_pin = u64(intr & u32(0xFF))
@@ -162,47 +174,54 @@ public boot_drivers: (st: u64, bi: u64, tar_start: u64, tar_end: u64, uart_ep: u
     rootcore.check_err("ioport_pci", sel4.x86_ioport_control_issue(ipc_buf, pci_cfg_addr, pci_cfg_data + 3, sel4.cap_init_cnode, pci_cap, sel4.cspace_depth_root))
 
     mut used_blk_pin: u64 = 999
-    (io_base: blk_io, irq_pin: blk_pin) := find_virtio_pci(ipc_buf, pci_cap, 0x1001, 0x1042)
+    (io_base: blk_io, io_size: blk_sz, irq_pin: blk_pin) := find_virtio_pci(ipc_buf, pci_cap, 0x1001, 0x1042)
+    mut blk_ioport: u64 = 0
+    mut blk_irq: u64 = 0
+    mut blk_ntfn: u64 = 0
+    mut blk_has_irq: u64 = 0
     if blk_io <> 0 then
-        used_blk_pin = blk_pin
-        blk_ioport := rootcore.alloc_slot(st)
-        rootcore.check_err("ioport_vblk", sel4.x86_ioport_control_issue(ipc_buf, blk_io, blk_io + 0x3F, sel4.cap_init_cnode, blk_ioport, sel4.cspace_depth_root))
-
-        blk_irq := rootcore.alloc_slot(st)
-        rootcore.check_err("irq_ioapic_blk", sel4.x86_irq_get_ioapic(ipc_buf, sel4.cap_init_cnode, blk_irq, sel4.cspace_depth_root, 0, blk_pin, 1, 1, blk_pin))
-        blk_ntfn := rootcore.alloc_object(st, sel4.obj_notification, sel4.obj_notification_bits)
-        blk_ntfn_badged := rootcore.alloc_slot(st)
-        rootcore.check_err("mint_blk_ntfn", sel4.cnode_mint(ipc_buf, sel4.cap_init_cnode, blk_ntfn_badged, sel4.cspace_depth_root, sel4.cap_init_cnode, blk_ntfn, sel4.cspace_depth_root, sel4.rights_all, blk_irq_badge))
-        rootcore.check_err("irq_set_blk", sel4.irq_handler_set_notification(ipc_buf, blk_irq, blk_ntfn_badged))
-
-        sel4.write_u64(st + rootcore.st_ioport_cap, blk_ioport)
-        sel4.write_u64(st + rootcore.st_irq_ntfn, blk_ntfn)
-        t_blk := rootcore.load_elf_manifest(st, blkd_elf, blk_ep, blk_irq, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
-        sel4.write_u64(st + rootcore.st_ioport_cap, 0)
-        sel4.write_u64(st + rootcore.st_irq_ntfn, 0)
-        blk_vs := sel4.read_u64(st + rootcore.st_last_vspace)
-
-        alloc_16k_dma_for_pci(st, blk_vs, blk_io, 1)
-        mut spg: u64 = 0
-        while spg < rootcore.blk_sring_pages do
-            sf := sel4.read_u64(sring_caps_buf + (spg * 8))
-            rootcore.check_err("map_blk_sring", rootcore.map_page(st, blk_vs, sf, rootcore.blk_sring_vaddr + (spg * sel4.page_size), sel4.rights_rw))
-            spg = spg + 1
-        end while
-
-        rootcore.check_err("resume_blkd", sel4.tcb_resume(ipc_buf, t_blk))
-        ipc.console_write(ipc_buf, uart_ep, "[blkd.elf] isolated virtio-blk-pci + sring + IOAPIC IRQ driver online.\n")
+        blk_ioport = rootcore.alloc_slot(st)
+        rootcore.check_err("ioport_vblk", sel4.x86_ioport_control_issue(ipc_buf, blk_io, blk_io + blk_sz - 1, sel4.cap_init_cnode, blk_ioport, sel4.cspace_depth_root))
+        if blk_pin > 0 and blk_pin < 24 and blk_pin <> com1_irq_pin then
+            blk_irq = rootcore.alloc_slot(st)
+            if sel4.x86_irq_get_ioapic(ipc_buf, sel4.cap_init_cnode, blk_irq, sel4.cspace_depth_root, 0, blk_pin, 1, 1, blk_pin) == sel4.no_error then
+                blk_ntfn = rootcore.alloc_object(st, sel4.obj_notification, sel4.obj_notification_bits)
+                blk_ntfn_badged := rootcore.alloc_slot(st)
+                rootcore.check_err("mint_blk_ntfn", sel4.cnode_mint(ipc_buf, sel4.cap_init_cnode, blk_ntfn_badged, sel4.cspace_depth_root, sel4.cap_init_cnode, blk_ntfn, sel4.cspace_depth_root, sel4.rights_all, blk_irq_badge))
+                rootcore.check_err("irq_set_blk", sel4.irq_handler_set_notification(ipc_buf, blk_irq, blk_ntfn_badged))
+                blk_has_irq = 1
+                used_blk_pin = blk_pin
+            else
+                blk_irq = 0
+            end if
+        end if
     end if
+    -- Always boot `blkd.elf` (even with `blk_io = 0`, it serves `status_io_err` instead of hanging `vfsd`)
+    sel4.write_u64(st + rootcore.st_ioport_cap, blk_ioport)
+    sel4.write_u64(st + rootcore.st_irq_ntfn, blk_ntfn)
+    t_blk := rootcore.load_elf_manifest(st, blkd_elf, blk_ep, blk_irq, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+    sel4.write_u64(st + rootcore.st_ioport_cap, 0)
+    sel4.write_u64(st + rootcore.st_irq_ntfn, 0)
+    blk_vs := sel4.read_u64(st + rootcore.st_last_vspace)
+    alloc_16k_dma_for_pci(st, blk_vs, blk_io, blk_has_irq)
+    mut spg: u64 = 0
+    while spg < rootcore.blk_sring_pages do
+        sf := sel4.read_u64(sring_caps_buf + (spg * 8))
+        rootcore.check_err("map_blk_sring", rootcore.map_page(st, blk_vs, sf, rootcore.blk_sring_vaddr + (spg * sel4.page_size), sel4.rights_rw))
+        spg = spg + 1
+    end while
+    rootcore.check_err("resume_blkd", sel4.tcb_resume(ipc_buf, t_blk))
+    ipc.console_write(ipc_buf, uart_ep, "[blkd.elf] isolated virtio-blk-pci + sring + IOAPIC IRQ driver online.\n")
 
-    (io_base: ninep_io, irq_pin: ninep_pin) := find_virtio_pci(ipc_buf, pci_cap, 0x1009, 0x1049)
+    (io_base: ninep_io, io_size: ninep_sz, irq_pin: ninep_pin) := find_virtio_pci(ipc_buf, pci_cap, 0x1009, 0x1049)
+    mut ninep_ioport: u64 = 0
+    mut ninep_irq: u64 = 0
+    mut ninep_ntfn: u64 = 0
+    mut has_irq: u64 = 0
     if ninep_io <> 0 then
-        ninep_ioport := rootcore.alloc_slot(st)
-        rootcore.check_err("ioport_v9p", sel4.x86_ioport_control_issue(ipc_buf, ninep_io, ninep_io + 0x3F, sel4.cap_init_cnode, ninep_ioport, sel4.cspace_depth_root))
-
-        mut ninep_irq: u64 = 0
-        mut ninep_ntfn: u64 = 0
-        mut has_irq: u64 = 0
-        if ninep_pin <> used_blk_pin and ninep_pin <> com1_irq_pin then
+        ninep_ioport = rootcore.alloc_slot(st)
+        rootcore.check_err("ioport_v9p", sel4.x86_ioport_control_issue(ipc_buf, ninep_io, ninep_io + ninep_sz - 1, sel4.cap_init_cnode, ninep_ioport, sel4.cspace_depth_root))
+        if ninep_pin > 0 and ninep_pin < 24 and ninep_pin <> used_blk_pin and ninep_pin <> com1_irq_pin then
             ninep_irq = rootcore.alloc_slot(st)
             if sel4.x86_irq_get_ioapic(ipc_buf, sel4.cap_init_cnode, ninep_irq, sel4.cspace_depth_root, 0, ninep_pin, 1, 1, ninep_pin) == sel4.no_error then
                 ninep_ntfn = rootcore.alloc_object(st, sel4.obj_notification, sel4.obj_notification_bits)
@@ -214,18 +233,17 @@ public boot_drivers: (st: u64, bi: u64, tar_start: u64, tar_end: u64, uart_ep: u
                 ninep_irq = 0
             end if
         end if
-
-        sel4.write_u64(st + rootcore.st_ioport_cap, ninep_ioport)
-        sel4.write_u64(st + rootcore.st_irq_ntfn, ninep_ntfn)
-        t_9p := rootcore.load_elf_manifest(st, ninepd_elf, ninep_ep, ninep_irq, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
-        sel4.write_u64(st + rootcore.st_ioport_cap, 0)
-        sel4.write_u64(st + rootcore.st_irq_ntfn, 0)
-        ninep_vs := sel4.read_u64(st + rootcore.st_last_vspace)
-
-        alloc_16k_dma_for_pci(st, ninep_vs, ninep_io, has_irq)
-        rootcore.check_err("resume_9pd", sel4.tcb_resume(ipc_buf, t_9p))
-        ipc.console_write(ipc_buf, uart_ep, "[9pd.elf] isolated virtio-9p-pci driver (/host) online.\n")
     end if
+    -- Always boot `ninepd.elf` (even with `ninep_io = 0`, it serves `status_io_err` instead of hanging `/host`)
+    sel4.write_u64(st + rootcore.st_ioport_cap, ninep_ioport)
+    sel4.write_u64(st + rootcore.st_irq_ntfn, ninep_ntfn)
+    t_9p := rootcore.load_elf_manifest(st, ninepd_elf, ninep_ep, ninep_irq, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+    sel4.write_u64(st + rootcore.st_ioport_cap, 0)
+    sel4.write_u64(st + rootcore.st_irq_ntfn, 0)
+    ninep_vs := sel4.read_u64(st + rootcore.st_last_vspace)
+    alloc_16k_dma_for_pci(st, ninep_vs, ninep_io, has_irq)
+    rootcore.check_err("resume_9pd", sel4.tcb_resume(ipc_buf, t_9p))
+    ipc.console_write(ipc_buf, uart_ep, "[9pd.elf] isolated virtio-9p-pci driver (/host) online.\n")
 
     base_active = 5
     first_seq_pid = 6
