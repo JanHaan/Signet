@@ -36,6 +36,9 @@ nix develop --command make run
 # 3. Or explicitly select a target architecture (`aarch64` or `x86_64`)
 nix develop --command make ARCH=aarch64 run
 nix develop --command make ARCH=x86_64 run
+
+# 4. Run the automated QEMU end-to-end test suite for both architectures
+nix develop --command make test
 ```
 
 Inside the Signet shell (`signet>`), type `help` to explore commands:

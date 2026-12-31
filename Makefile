@@ -10,7 +10,7 @@ else
 CMAKE_CC_ARGS := -DCROSS_COMPILER_PREFIX=$(ARCH)-unknown-linux-gnu- -DCMAKE_C_COMPILER=$(ARCH)-unknown-linux-gnu-gcc -DCMAKE_ASM_COMPILER=$(ARCH)-unknown-linux-gnu-gcc
 endif
 
-.PHONY: all configure build run clean
+.PHONY: all configure build run test test-arch clean
 
 all: build
 
@@ -56,6 +56,14 @@ run: build $(DISK_IMG)
 else
 $(error Unsupported ARCH='$(ARCH)'. Supported: aarch64, x86_64)
 endif
+
+test-arch: build
+	python3 tests/qemu_smoke.py $(ARCH)
+
+test:
+	$(MAKE) ARCH=aarch64 build
+	$(MAKE) ARCH=x86_64 build
+	python3 tests/qemu_smoke.py aarch64 x86_64
 
 clean:
 	rm -rf build
