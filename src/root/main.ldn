@@ -52,8 +52,11 @@ public root_main: (bi: u64) -> none =
     -- 3. Boot standalone arch-independent `shell.elf`
     _ = rootcore.load_elf_manifest(st, shell_elf, 0, 0, uart_ep, vfs_ep, procmgr_ep, blk_ep, ninep_ep, 0, 0, 0, ipc.cap_right_rw, true)
 
-    -- 4. Enter shared non-blocking `procmgr` event loop
+    -- 4. Enter shared non-blocking `procmgr` event loop (returns on `op_reboot`)
     rootcore.procmgr_run(st, procmgr_ep, uart_ep, vfs_ep, hello_elf, edit_elf, base_active, first_seq_pid, board.ps_banner(), board.caps_header())
+
+    -- 5. Board-specific hardware reset
+    board.reboot(st)
 end root_main
 
 public main: () -> (code: i32) =

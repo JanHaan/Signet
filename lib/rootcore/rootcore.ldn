@@ -47,6 +47,7 @@ public st_active_pid: u64 = 120
 public st_irq_ntfn: u64 = 128
 public st_blk_badge: u64 = 136
 public st_ioport_cap: u64 = 144
+public st_pm_mapped: u64 = 152
 
 pool_off_cslots: u64 = 0x000
 pool_off_pid_cslots: u64 = 0x400
@@ -695,6 +696,13 @@ public procmgr_run: (st: u64, procmgr_ep: u64, uart_ep: u64, vfs_ep: u64, hello_
                     rep_st = ipc.status_ok
                     rep_mr1 = pos
                     rep_len = ipc.inline_msg_len(pos)
+                end if
+
+                if op == ipc.op_reboot then
+                    rep_tag_rb := sel4.msg_info_new(0, 0, 0, 2)
+                    sel4.syscall_raw(sel4.sys_send, rpc_reply_slot, rep_tag_rb, ipc.status_ok, 0, 0, 0, scratch)
+                    ipc.console_write(ipc_buf, uart_ep, "[root] Rebooting system...\n")
+                    return
                 end if
 
                 rep_tag := sel4.msg_info_new(0, 0, 0, rep_len)

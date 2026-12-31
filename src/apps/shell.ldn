@@ -727,6 +727,7 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
         ipc.console_write(ipc_buf, cap_console, "  blk-write <sec> <txt>   write persistent sector via blkd\n")
         ipc.console_write(ipc_buf, cap_console, "  host-ls                 list live host directory via 9pd (/host)\n")
         ipc.console_write(ipc_buf, cap_console, "  host-cat <file>         read live host file via 9pd (/host)\n")
+        ipc.console_write(ipc_buf, cap_console, "  reboot                  clean hardware reboot (RPi4 PM / PSCI / x86 CF9)\n")
         return
     end if
 
@@ -856,6 +857,13 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
         if sel4.read_u64(scratch + 16) == ipc.status_ok then
             print_ipc_payload(ipc_buf, sel4.read_u64(scratch + 24))
         end if
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "reboot") then
+        ipc.console_write(ipc_buf, cap_console, "Rebooting...\n")
+        tag := sel4.msg_info_new(0, 0, 0, 2)
+        sel4.syscall_raw(sel4.sys_call, cap_procmgr, tag, ipc.op_reboot, 0, 0, 0, scratch)
         return
     end if
 

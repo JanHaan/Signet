@@ -89,6 +89,9 @@ public inv_irq_handler_ack: u64 = 27
 --- Bind a `Notification` to an `IRQHandler` (`IRQSetIRQHandler`).
 public inv_irq_handler_set_notification: u64 = 28
 
+--- Invoke an ARM64 Secure Monitor Call (`ARMSMCCall`, requires `KernelAllowSMCCalls`).
+public inv_arm_smc_call: u64 = 37
+
 --- Map a paging structure (L1/L2/L3 table) into an ARMv8 VSpace.
 public inv_arm_page_table_map: u64 = 38
 
@@ -168,6 +171,12 @@ public cap_irq_control: u64 = 4
 
 --- Initial ASID pool capability slot (`seL4_CapInitThreadASIDPool`).
 public cap_init_asid_pool: u64 = 6
+
+--- Global ARM SMC capability slot (`seL4_CapSMC`, when `KernelAllowSMCCalls` is enabled).
+public cap_smc: u64 = 15
+
+--- ARM PSCI v0.2+ `SYSTEM_RESET` SMC function ID.
+public psci_system_reset: u64 = 0x84000009
 
 --- Full word depth (64 bits) used when addressing slots in the root CSpace.
 public cspace_depth_root: u64 = 64
@@ -619,6 +628,20 @@ end irq_handler_ack
 public signal: (ipc_buf: u64, ntfn: u64) -> none =
     syscall_raw(sys_nb_send, ntfn, 0, 0, 0, 0, 0, ipc_buf + ipc_scratch_offset)
 end signal
+
+--- Invoke an ARM64 SMC (`seL4_ARM_SMC_Call`) via `smc_cap` (`cap_smc` or badged cap).
+--- Passes 8 SMC registers (`func_id, a1, a2, a3, 0, 0, 0, 0`) as required by seL4.
+public arm_smc_call: (ipc_buf: u64, smc_cap: u64, func_id: u64, a1: u64, a2: u64, a3: u64) -> (err: u64, r0: u64) =
+    ipc_set_mr(ipc_buf, 4, 0)
+    ipc_set_mr(ipc_buf, 5, 0)
+    ipc_set_mr(ipc_buf, 6, 0)
+    ipc_set_mr(ipc_buf, 7, 0)
+    scratch := ipc_buf + ipc_scratch_offset
+    tag := msg_info_new(inv_arm_smc_call, 0, 0, 8)
+    syscall_raw(sys_call, smc_cap, tag, func_id, a1, a2, a3, scratch)
+    err = msg_info_label(read_u64(scratch + 8))
+    r0 = read_u64(scratch + 16)
+end arm_smc_call
 
 -- ============================================================================
 -- Arch-Independent Paging Wrappers (shared by `lib/rootcore`)

@@ -84,6 +84,9 @@ public op_ps: u64 = 18
 --- Query live dynamic `/proc/caps` table generated from `procmgr`'s process table.
 public op_caps: u64 = 19
 
+--- Trigger a board-specific hardware reset (BCM2711 PM watchdog / PSCI / x86_64 CF9).
+public op_reboot: u64 = 22
+
 --- Well-known `procmgr` app ID for `hello.elf`.
 public app_id_hello: u64 = 1
 
