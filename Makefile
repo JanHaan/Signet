@@ -96,7 +96,7 @@ rpi4-netboot:
 	@echo "Deployed build/aarch64-rpi4/kernel8.img -> $(RPI4_TFTP_DIR)/kernel8.img"
 	@if [ -e "$(RPI4_CTL)" ]; then \
 		printf 'RESET\n' > "$(RPI4_CTL)"; \
-		echo "Pulsed GLOBAL_EN reset via $(RPI4_CTL)"; \
+		echo "Pulsed Pi 4B RUN reset via $(RPI4_CTL)"; \
 	else \
 		echo "No control port at $(RPI4_CTL); power-cycle or run 'reboot' on the Pi 4B."; \
 	fi

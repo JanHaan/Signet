@@ -4,7 +4,7 @@ This guide wires a Raspberry Pi 4B beside `rigpi` to `epycmicro` over your exist
 
 ---
 
-## 1. Hardware Wiring (Pi Pico → Pi 4B)
+## 1. Hardware Wiring (Pi Pico → Pi 4B, 4 Jumper Wires — No MOSFET)
 
 Power the Pi 4B from its own dedicated **5V / 3A USB-C supply** (do not power it from a USB3 hub port). Plug the Pi Pico into `epycmicro` over USB.
 
@@ -13,11 +13,9 @@ Power the Pi 4B from its own dedicated **5V / 3A USB-C supply** (do not power it
 | Pin 1 (`GP0`, UART0 TX) | Serial TX | Pi 4B Pin 10 (`GPIO 15` / RXD) |
 | Pin 2 (`GP1`, UART0 RX) | Serial RX | Pi 4B Pin 8 (`GPIO 14` / TXD) |
 | Pin 3 (`GND`) | Common Ground | Pi 4B Pin 6 (`GND`) |
-| Pin 4 (`GP2`) | Reset Drive (active HIGH) | `10 kΩ` resistor → NPN (`2N2222` / `BC547`) Base (or `2N7000` MOSFET Gate) |
-| — | Transistor Collector / Drain | Pi 4B **`GLOBAL_EN`** pad (2-pin header next to USB-C) |
-| — | Transistor Emitter / Source | Common `GND` |
+| Pin 4 (`GP2`, open-drain) | SoC Reset | Pi 4B **J2 `RUN`** pin (3.3V, next to `GND` on the 3-pin J2 header) |
 
-> **Why the transistor?** `GLOBAL_EN` on the Pi 4B is pulled up to 5V on the MxL7704 PMIC. Never connect a 3.3V push-pull GPIO directly to `GLOBAL_EN`; a single NPN or N-MOSFET gives a safe open-drain pull-to-GND reset.
+> **Why `RUN` instead of `GLOBAL_EN`?** `RUN` is a 3.3V SoC reset pin, so `GP2` can drive it directly in software open-drain mode (`GPIO_IN` Hi-Z when idle, `GPIO_OUT` LOW for 250 ms to reset) with **zero extra components**. Do **not** wire `GP2` directly to `GLOBAL_EN` (which is pulled up to 5V). Keep `POWER_OFF_ON_HALT=0` in the EEPROM config below so `RUN` always wakes the Pi.
 
 ---
 
@@ -118,7 +116,7 @@ Ensure your build user can write `kernel8.img` into `/srv/tftp/signet-pi4` (`sud
 
 ```sh
 # Build kernel8.img, atomically stage to /srv/tftp/signet-pi4/kernel8.img,
-# and pulse GLOBAL_EN via /dev/ttySignetPi4Ctl:
+# and pulse J2 RUN reset via /dev/ttySignetPi4Ctl:
 nix develop --command make rpi4-netboot
 
 # Or build, deploy, reboot, and run the full automated hardware smoke suite:

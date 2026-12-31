@@ -1,13 +1,12 @@
 // Signet Raspberry Pi 4B Dual-CDC Debug Probe (RP2040 / Pi Pico)
 //
-// Wiring:
+// Wiring (zero extra components — 4 jumper wires total):
 //   Pico GP0 (UART0 TX, Pin 1)  -> Pi 4B Pin 10 (GPIO 15 RXD)
 //   Pico GP1 (UART0 RX, Pin 2)  <- Pi 4B Pin 8  (GPIO 14 TXD)
 //   Pico GND (Pin 3)            -- Pi 4B Pin 6  (GND)
-//   Pico GP2 (Pin 4)            -> 10k resistor -> NPN (2N2222/BC547) base
-//                                  (or 2N7000 N-MOSFET gate)
-//                                  Collector/Drain -> Pi 4B GLOBAL_EN
-//                                  Emitter/Source  -> GND
+//   Pico GP2 (Pin 4, open-drain)-> Pi 4B J2 RUN pin (3.3V SoC reset)
+//                                  (Hi-Z input when idle, driven LOW to reset;
+//                                   do NOT connect directly to 5V GLOBAL_EN)
 //
 // USB interfaces:
 //   CDC 0 (/dev/ttySignetPi4):    115200 8N1 UART bridge (never glitches reset)
@@ -24,8 +23,8 @@
 #define UART_TX_PIN      0
 #define UART_RX_PIN      1
 
-// Active-HIGH output into NPN/N-MOSFET stage that pulls Pi 4B GLOBAL_EN to GND.
-#define RESET_DRIVE_PIN  2
+// Software open-drain output directly connected to Pi 4B J2 RUN (3.3V).
+#define RESET_PIN        2
 #define RESET_PULSE_MS   250
 
 #ifdef PICO_DEFAULT_LED_PIN
@@ -38,6 +37,22 @@ static absolute_time_t reset_release_at;
 static char ctl_line[64];
 static size_t ctl_len = 0;
 
+static void reset_assert(void) {
+    gpio_put(RESET_PIN, 0);
+    gpio_set_dir(RESET_PIN, GPIO_OUT);
+#ifdef LED_PIN
+    gpio_put(LED_PIN, 0);
+#endif
+}
+
+static void reset_release(void) {
+    gpio_set_dir(RESET_PIN, GPIO_IN);
+    gpio_disable_pulls(RESET_PIN);
+#ifdef LED_PIN
+    gpio_put(LED_PIN, 1);
+#endif
+}
+
 static void ctl_reply(const char *s) {
     tud_cdc_n_write_str(1, s);
     tud_cdc_n_write_flush(1);
@@ -46,26 +61,17 @@ static void ctl_reply(const char *s) {
 static void handle_ctl_command(void) {
     ctl_line[ctl_len] = '\0';
     if (strcmp(ctl_line, "RESET") == 0 || strcmp(ctl_line, "reset") == 0) {
-        gpio_put(RESET_DRIVE_PIN, 1);
-#ifdef LED_PIN
-        gpio_put(LED_PIN, 0);
-#endif
+        reset_assert();
         reset_pulsing = true;
         reset_release_at = make_timeout_time_ms(RESET_PULSE_MS);
         ctl_reply("OK RESET\r\n");
     } else if (strcmp(ctl_line, "HOLD") == 0 || strcmp(ctl_line, "hold") == 0) {
         reset_pulsing = false;
-        gpio_put(RESET_DRIVE_PIN, 1);
-#ifdef LED_PIN
-        gpio_put(LED_PIN, 0);
-#endif
+        reset_assert();
         ctl_reply("OK HOLD\r\n");
     } else if (strcmp(ctl_line, "RELEASE") == 0 || strcmp(ctl_line, "release") == 0) {
         reset_pulsing = false;
-        gpio_put(RESET_DRIVE_PIN, 0);
-#ifdef LED_PIN
-        gpio_put(LED_PIN, 1);
-#endif
+        reset_release();
         ctl_reply("OK RELEASE\r\n");
     } else if (strcmp(ctl_line, "PING") == 0 || strcmp(ctl_line, "ping") == 0) {
         ctl_reply("PONG signet-pico-probe\r\n");
@@ -99,10 +105,7 @@ static void uart_bridge_task(void) {
 
 static void ctl_task(void) {
     if (reset_pulsing && time_reached(reset_release_at)) {
-        gpio_put(RESET_DRIVE_PIN, 0);
-#ifdef LED_PIN
-        gpio_put(LED_PIN, 1);
-#endif
+        reset_release();
         reset_pulsing = false;
     }
 
@@ -119,10 +122,11 @@ static void ctl_task(void) {
 }
 
 int main(void) {
-    // Safe default: transistor OFF -> GLOBAL_EN released (Pi 4B runs normally)
-    gpio_init(RESET_DRIVE_PIN);
-    gpio_set_dir(RESET_DRIVE_PIN, GPIO_OUT);
-    gpio_put(RESET_DRIVE_PIN, 0);
+    // Safe default: high-impedance input -> Pi 4B 3.3V pull-up holds RUN high
+    gpio_init(RESET_PIN);
+    gpio_disable_pulls(RESET_PIN);
+    gpio_set_dir(RESET_PIN, GPIO_IN);
+    gpio_put(RESET_PIN, 0);
 
 #ifdef LED_PIN
     gpio_init(LED_PIN);
