@@ -23,7 +23,7 @@ def qemu_cmd(arch: str, disk_path: str) -> list[str]:
             "-device", "virtio-blk-device,drive=hd0",
             "-virtfs", "local,path=.,mount_tag=host0,security_model=none,id=host0",
             "-device", "virtio-9p-device,fsdev=host0,mount_tag=host0",
-            "-kernel", "build/aarch64/images/landin_root-image-arm-qemu-arm-virt",
+            "-kernel", "build/aarch64-qemu-arm-virt/images/landin_root-image-arm-qemu-arm-virt",
         ]
     if arch == "x86_64":
         return [
@@ -37,8 +37,8 @@ def qemu_cmd(arch: str, disk_path: str) -> list[str]:
             "-device", "virtio-blk-pci,drive=hd0",
             "-virtfs", "local,path=.,mount_tag=host0,security_model=none,id=host0",
             "-device", "virtio-9p-pci,fsdev=host0,mount_tag=host0",
-            "-kernel", "build/x86_64/images/kernel-x86_64-pc99",
-            "-initrd", "build/x86_64/images/landin_root-image-x86_64-pc99",
+            "-kernel", "build/x86_64-pc99/images/kernel-x86_64-pc99",
+            "-initrd", "build/x86_64-pc99/images/landin_root-image-x86_64-pc99",
         ]
     raise ValueError(f"Unsupported arch: {arch}")
 

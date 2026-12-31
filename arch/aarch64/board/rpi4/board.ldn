@@ -1,0 +1,152 @@
+--  Signet Board Support (`aarch64` / Raspberry Pi 4B `bcm2711`):
+--  Pure-Landin `_sel4_start`, initrd accessors, BCM2711 PL011 (`0xFE201000`,
+--  GIC-400 SPI IRQ 153) `uartd.elf`, and 256 KiB RAM-backed `blkd.elf` (`ramblk`)
+--  so unmodified `vfsd.elf` (`gefs`) + `shell.elf` + `edit.elf` + `hello.elf`
+--  run on real Raspberry Pi 4B silicon.
+import signet/lib/sel4
+import signet/lib/ipc
+import signet/lib/tar
+import signet/lib/rootcore
+
+pl011_paddr: u64 = 0xFE201000
+pl011_vaddr: u64 = 0x30000000
+pl011_irq: u64 = 153 -- GIC SPI 121 (32 + 0x79) from bcm2711 rpi4.dts
+pl011_irq_badge: u64 = 0x100
+
+ram_disk_vaddr: u64 = 0x32000000
+ram_disk_pages: u64 = 64 -- 256 KiB (512 x 512 B sectors)
+
+link(symbol: "_sel4_start")
+public extern(naked) start_entry: () -> none =
+    assembler.block("""
+        mov x19, x0
+        adrp x1, _stack_top
+        add x1, x1, :lo12:_stack_top
+        mov sp, x1
+        adrp x2, __bss_start
+        add x2, x2, :lo12:__bss_start
+        adrp x3, __bss_end
+        add x3, x3, :lo12:__bss_end
+    1:
+        cmp x2, x3
+        b.hs 2f
+        str xzr, [x2], #8
+        b 1b
+    2:
+        mov x0, x19
+        bl landin_root_main
+    3:
+        b 3b
+    """)
+end start_entry
+
+public get_initrd_start: () -> (fn_addr: u64) =
+    fn_addr = assembler.block("adrp {r}, _binary_initrd_tar_start\nadd {r}, {r}, :lo12:_binary_initrd_tar_start", out r: u64 at general)
+end get_initrd_start
+
+public get_initrd_end: () -> (fn_addr: u64) =
+    fn_addr = assembler.block("adrp {r}, _binary_initrd_tar_end\nadd {r}, {r}, :lo12:_binary_initrd_tar_end", out r: u64 at general)
+end get_initrd_end
+
+retype_device_frame: (st: u64, bi: u64, target_paddr: u64) -> (frame: u64) =
+    ipc_buf := sel4.read_u64(st + rootcore.st_ipc_buf)
+    ut_start := sel4.read_u64(bi + rootcore.bi_off_untyped_start)
+    ut_end := sel4.read_u64(bi + rootcore.bi_off_untyped_end)
+    ut_count := ut_end - ut_start
+    ut_list := bi + rootcore.bi_off_untyped_list
+    frame = 0
+    mut i: u64 = 0
+    while i < ut_count do
+        desc := ut_list + (i * rootcore.bi_untyped_desc_size)
+        paddr := sel4.read_u64(desc)
+        size := u64(1) << u64(sel4.read_u8(desc + 8))
+        if sel4.read_u8(desc + 9) <> 0 and target_paddr >= paddr and (target_paddr + sel4.page_size) <= (paddr + size) then
+            ut_cap := ut_start + i
+            mut cur := paddr
+            while cur < target_paddr do
+                rem := target_paddr - cur
+                mut step_bits: u64 = 12
+                mut b: u64 = 24
+                while b > 12 do
+                    step := u64(1) << b
+                    if step <= rem and (cur & (step - 1)) == 0 then
+                        step_bits = b
+                        b = 12
+                    else
+                        b = b - 1
+                    end if
+                end while
+                skip := rootcore.alloc_slot(st)
+                if step_bits == 12 then
+                    rootcore.check_err("skip_dev", sel4.untyped_retype(ipc_buf, ut_cap, sel4.obj_small_page, 12, sel4.cap_init_cnode, 0, 0, skip, 1))
+                else
+                    rootcore.check_err("skip_dev_ut", sel4.untyped_retype(ipc_buf, ut_cap, sel4.obj_untyped, step_bits, sel4.cap_init_cnode, 0, 0, skip, 1))
+                end if
+                cur = cur + (u64(1) << step_bits)
+            end while
+            frame = rootcore.alloc_slot(st)
+            rootcore.check_err("retype_dev", sel4.untyped_retype(ipc_buf, ut_cap, sel4.obj_small_page, sel4.obj_small_page_bits, sel4.cap_init_cnode, 0, 0, frame, 1))
+            return
+        end if
+        i = i + 1
+    end while
+end retype_device_frame
+
+public boot_drivers: (st: u64, bi: u64, tar_start: u64, tar_end: u64, uart_ep: u64, blk_ep: u64, ninep_ep: u64, sring_caps_buf: u64) -> (base_active: u64, first_seq_pid: u64) =
+    _ = ninep_ep
+    ipc_buf := sel4.read_u64(st + rootcore.st_ipc_buf)
+    uartd_elf := tar.find(tar_start, tar_end, "uartd.elf")
+    blkd_elf := tar.find(tar_start, tar_end, "blkd.elf")
+
+    -- 1. BCM2711 PL011 UART0 (`0xFE201000`, GIC IRQ 153) -> `uartd.elf`
+    pl011_frame := retype_device_frame(st, bi, pl011_paddr)
+    if pl011_frame <> 0 then
+        uart_irq := rootcore.alloc_slot(st)
+        rootcore.check_err("irq_get_pl011", sel4.irq_control_get(ipc_buf, pl011_irq, sel4.cap_init_cnode, uart_irq, sel4.cspace_depth_root))
+        uart_ntfn := rootcore.alloc_object(st, sel4.obj_notification, sel4.obj_notification_bits)
+        uart_ntfn_badged := rootcore.alloc_slot(st)
+        rootcore.check_err("mint_uart_ntfn", sel4.cnode_mint(ipc_buf, sel4.cap_init_cnode, uart_ntfn_badged, sel4.cspace_depth_root, sel4.cap_init_cnode, uart_ntfn, sel4.cspace_depth_root, sel4.rights_all, pl011_irq_badge))
+        rootcore.check_err("irq_set_ntfn", sel4.irq_handler_set_notification(ipc_buf, uart_irq, uart_ntfn_badged))
+
+        t_uart := rootcore.load_elf_manifest(st, uartd_elf, uart_ep, uart_irq, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+        uart_vs := sel4.read_u64(st + rootcore.st_last_vspace)
+        rootcore.check_err("map_pl011", rootcore.map_page_attr(st, uart_vs, pl011_frame, pl011_vaddr, sel4.rights_rw, sel4.vm_attr_device))
+        rootcore.check_err("bind_uart_ntfn", sel4.tcb_bind_notification(ipc_buf, t_uart, uart_ntfn))
+        rootcore.check_err("resume_uartd", sel4.tcb_resume(ipc_buf, t_uart))
+        ipc.console_write(ipc_buf, uart_ep, "[uartd.elf] isolated BCM2711 PL011 IRQ-153 driver online.\n")
+    end if
+
+    -- 2. Isolated 256 KiB RAM-backed block driver (`ramblk` -> `blkd.elf`) + shared `sring`
+    t_blk := rootcore.load_elf_manifest(st, blkd_elf, blk_ep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+    blk_vs := sel4.read_u64(st + rootcore.st_last_vspace)
+    mut rp: u64 = 0
+    while rp < ram_disk_pages do
+        rf := rootcore.alloc_object(st, sel4.obj_small_page, sel4.obj_small_page_bits)
+        rootcore.zero_frame(st, rf)
+        rootcore.check_err("map_ramblk", rootcore.map_page(st, blk_vs, rf, ram_disk_vaddr + (rp * sel4.page_size), sel4.rights_rw))
+        rp = rp + 1
+    end while
+    mut spg: u64 = 0
+    while spg < rootcore.blk_sring_pages do
+        sf := sel4.read_u64(sring_caps_buf + (spg * 8))
+        rootcore.check_err("map_blk_sring", rootcore.map_page(st, blk_vs, sf, rootcore.blk_sring_vaddr + (spg * sel4.page_size), sel4.rights_rw))
+        spg = spg + 1
+    end while
+    rootcore.check_err("resume_blkd", sel4.tcb_resume(ipc_buf, t_blk))
+    ipc.console_write(ipc_buf, uart_ep, "[blkd.elf] isolated 256 KiB ramblk + sring driver online.\n")
+
+    base_active = 4
+    first_seq_pid = 5
+end boot_drivers
+
+public banner_text: () -> (s: []u8) =
+    s = "  Signet (Raspberry Pi 4B / bcm2711): Minimal TCB + Slabs + gefs\n"
+end banner_text
+
+public ps_banner: () -> (s: []u8) =
+    s = "Signet procmgr (rpi4 / bcm2711, non-blocking + 256 KiB slabs):\n  Active isolated ELFs: "
+end ps_banner
+
+public caps_header: () -> (s: []u8) =
+    s = "PID  Binary     State    CSpace & Slab (rpi4)\n  1  uartd.elf  running  BCM2711 PL011 0xFE201000 + IRQ 153\n  2  blkd.elf   running  256 KiB ramblk + sring\n  3  vfsd.elf   running  gefs CoW B-tree + sring + blk_ep\n  4  shell.elf  running  uart, vfs(RW/RO), procmgr, blk\n"
+end caps_header

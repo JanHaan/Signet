@@ -1,7 +1,18 @@
 HOST_ARCH := $(shell uname -m)
 ARCH      ?= $(HOST_ARCH)
+RPI4_MEMORY ?= 1024
 
-BUILD_DIR := build/$(ARCH)
+ifeq ($(BOARD),)
+  ifeq ($(ARCH),aarch64)
+    BOARD := qemu-arm-virt
+  else ifeq ($(ARCH),x86_64)
+    BOARD := pc99
+  else
+    $(error Unsupported ARCH='$(ARCH)'. Supported: aarch64, x86_64)
+  endif
+endif
+
+BUILD_DIR := build/$(ARCH)-$(BOARD)
 DISK_IMG  := build/disk.img
 
 ifeq ($(ARCH),$(HOST_ARCH))
@@ -10,24 +21,29 @@ else
 CMAKE_CC_ARGS := -DCROSS_COMPILER_PREFIX=$(ARCH)-unknown-linux-gnu- -DCMAKE_C_COMPILER=$(ARCH)-unknown-linux-gnu-gcc -DCMAKE_ASM_COMPILER=$(ARCH)-unknown-linux-gnu-gcc
 endif
 
+CMAKE_BOARD_ARGS := -DSIGNET_ARCH=$(ARCH) -DSIGNET_BOARD=$(BOARD)
+ifeq ($(BOARD),rpi4)
+CMAKE_BOARD_ARGS += -DRPI4_MEMORY=$(RPI4_MEMORY)
+endif
+
 .PHONY: all configure build run test test-arch clean
 
 all: build
 
 configure:
-	cmake -G Ninja -B $(BUILD_DIR) -S . -DSIGNET_ARCH=$(ARCH) $(CMAKE_CC_ARGS)
+	cmake -G Ninja -B $(BUILD_DIR) -S . $(CMAKE_BOARD_ARGS) $(CMAKE_CC_ARGS)
 
 build: $(BUILD_DIR)/build.ninja
 	ninja -C $(BUILD_DIR)
 
 $(BUILD_DIR)/build.ninja: CMakeLists.txt
-	cmake -G Ninja -B $(BUILD_DIR) -S . -DSIGNET_ARCH=$(ARCH) $(CMAKE_CC_ARGS)
+	cmake -G Ninja -B $(BUILD_DIR) -S . $(CMAKE_BOARD_ARGS) $(CMAKE_CC_ARGS)
 
 $(DISK_IMG):
 	mkdir -p build
 	dd if=/dev/zero of=$(DISK_IMG) bs=1024 count=1024 status=none
 
-ifeq ($(ARCH),aarch64)
+ifeq ($(BOARD),qemu-arm-virt)
 run: build $(DISK_IMG)
 	qemu-system-aarch64 \
 		-machine virt \
@@ -40,7 +56,7 @@ run: build $(DISK_IMG)
 		-virtfs local,path=.,mount_tag=host0,security_model=none,id=host0 \
 		-device virtio-9p-device,fsdev=host0,mount_tag=host0 \
 		-kernel $(BUILD_DIR)/images/landin_root-image-arm-qemu-arm-virt
-else ifeq ($(ARCH),x86_64)
+else ifeq ($(BOARD),pc99)
 run: build $(DISK_IMG)
 	qemu-system-x86_64 \
 		-machine pc \
@@ -53,16 +69,20 @@ run: build $(DISK_IMG)
 		-device virtio-9p-pci,fsdev=host0,mount_tag=host0 \
 		-kernel $(BUILD_DIR)/images/kernel-x86_64-pc99 \
 		-initrd $(BUILD_DIR)/images/landin_root-image-x86_64-pc99
+else ifeq ($(BOARD),rpi4)
+run: build
+	@echo "Built Raspberry Pi 4B boot image: $(BUILD_DIR)/kernel8.img"
+	@echo "Copy $(BUILD_DIR)/kernel8.img to your SD card FAT32 boot partition (see docs/RPI4_BOOT.md)."
 else
-$(error Unsupported ARCH='$(ARCH)'. Supported: aarch64, x86_64)
+$(error Unsupported BOARD='$(BOARD)'. Supported: qemu-arm-virt, rpi4, pc99)
 endif
 
 test-arch: build
 	python3 tests/qemu_smoke.py $(ARCH)
 
 test:
-	$(MAKE) ARCH=aarch64 build
-	$(MAKE) ARCH=x86_64 build
+	$(MAKE) ARCH=aarch64 BOARD=qemu-arm-virt build
+	$(MAKE) ARCH=x86_64 BOARD=pc99 build
 	python3 tests/qemu_smoke.py aarch64 x86_64
 
 clean:

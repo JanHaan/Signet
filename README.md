@@ -39,6 +39,9 @@ nix develop --command make ARCH=x86_64 run
 
 # 4. Run the automated QEMU end-to-end test suite for both architectures
 nix develop --command make test
+
+# 5. Build a bootable Raspberry Pi 4B image (`build/aarch64-rpi4/kernel8.img`)
+nix develop --command make ARCH=aarch64 BOARD=rpi4 build
 ```
 
 Inside the Signet shell (`signet>`), type `help` to explore commands:
@@ -58,6 +61,7 @@ wait <job>                  host-ls / host-cat <file>   blk-read / blk-write
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System topology, Mermaid diagrams, `.signet.caps` lifecycle, and `gefs` CoW B-tree storage model.
 - [docs/SYSCALLS.md](docs/SYSCALLS.md) — Hybrid Fuchsia + Plan 9 capability IPC protocol specification.
+- [docs/RPI4_BOOT.md](docs/RPI4_BOOT.md) — Raspberry Pi 4B (`bcm2711`) `kernel8.img` SD card & serial console bring-up guide.
 - [PLAN.md](PLAN.md) — Roadmap toward self-hosting Landin compilation and a capability-native graphical workstation.
 - [LANDIN_FEEDBACK.md](LANDIN_FEEDBACK.md) — Compiler and toolchain ergonomics notes fed back into Landin.
 
