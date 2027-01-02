@@ -15,11 +15,11 @@ flowchart LR
     START4 --> ARM["4. Cortex-A72 (EL3/EL2/EL1)\nSignet kernel8.img (seL4)"]
 ```
 
-Because retail Pi 4Bs **do not have secure-boot OTP fuses blown**, the SPI EEPROM will happily load an **unsigned, custom VideoCore ELF** named `start4.elf` from `epycmicro`'s TFTP server.
+Because retail Pi 4Bs **do not have secure-boot OTP fuses blown**, the SPI EEPROM will happily load an **unsigned, custom VideoCore ELF** named `start4.elf` from your TFTP server.
 
 This gives you two huge advantages for rapid research:
 1. **LPDDR4 SDRAM, PMIC rails, PCIe, and Ethernet TFTP are already initialized** by the SPI EEPROM before `start4.elf` enters `_start`. You can focus immediately on VPU programming, clocks, Mailbox, HDMI, and ARM bring-up without writing LPDDR4 PHY training first.
-2. **5-second edit → TFTP → `GLOBAL_EN` reset cycle** with zero risk of bricking the board (if your `start4.elf` hangs, you just swap the file on `epycmicro` and pulse `RESET` on `/dev/ttySignetPi4Ctl`).
+2. **Fast edit → TFTP → `J2 RUN` reset cycle** with zero risk of bricking the board (if your `start4.elf` hangs, you just swap the file in your TFTP root and pulse `RESET` on `/dev/ttySignetPi4Ctl`).
 
 ---
 

@@ -6,3 +6,6 @@ result-*
 *.s
 *.elf
 *.img
+.rpi4-rig.env
+__pycache__/
+*.pyc

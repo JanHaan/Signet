@@ -122,9 +122,9 @@ def expect_in(out: str, needle: str, ctx: str) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Signet Raspberry Pi 4B hardware smoke test")
     ap.add_argument("--serial", default="/dev/ttySignetPi4", help="Pi 4B PL011 UART device")
-    ap.add_argument("--ctl", default="/dev/ttySignetPi4Ctl", help="Pi Pico GLOBAL_EN control device")
+    ap.add_argument("--ctl", default="/dev/ttySignetPi4Ctl", help="Pi Pico J2 RUN control device")
     ap.add_argument("--baud", type=int, default=115200)
-    ap.add_argument("--no-initial-reset", action="store_true", help="Skip initial GLOBAL_EN reset pulse")
+    ap.add_argument("--no-initial-reset", action="store_true", help="Skip initial J2 RUN reset pulse")
     ap.add_argument("--verbose", "-v", action="store_true", help="Stream live serial output")
     args = ap.parse_args()
 
@@ -137,7 +137,7 @@ def main() -> int:
     try:
         if not args.no_initial_reset:
             if pulse_pico_reset(args.ctl):
-                print(f"==> Pulsed GLOBAL_EN reset via {args.ctl}")
+                print(f"==> Pulsed J2 RUN reset via {args.ctl}")
             else:
                 print("==> No Pico control port found; waiting for Pi 4B boot banner...")
 

@@ -1,9 +1,18 @@
 HOST_ARCH := $(shell uname -m)
 ARCH      ?= $(HOST_ARCH)
 RPI4_MEMORY ?= 1024
+RPI4_TFTP_HOST ?=
 RPI4_TFTP_DIR ?= /srv/tftp/signet-pi4
+RPI4_PROBE_HOST ?=
 RPI4_SERIAL ?= /dev/ttySignetPi4
 RPI4_CTL ?= /dev/ttySignetPi4Ctl
+RPI4_RIG_ARGS := --tftp-dir "$(RPI4_TFTP_DIR)" --serial "$(RPI4_SERIAL)" --ctl "$(RPI4_CTL)"
+ifneq ($(RPI4_TFTP_HOST),)
+RPI4_RIG_ARGS += --tftp-host "$(RPI4_TFTP_HOST)"
+endif
+ifneq ($(RPI4_PROBE_HOST),)
+RPI4_RIG_ARGS += --probe-host "$(RPI4_PROBE_HOST)"
+endif
 
 ifeq ($(BOARD),)
   ifeq ($(ARCH),aarch64)
@@ -29,7 +38,7 @@ ifeq ($(BOARD),rpi4)
 CMAKE_BOARD_ARGS += -DRPI4_MEMORY=$(RPI4_MEMORY)
 endif
 
-.PHONY: all configure build run test test-arch rpi4-netboot rpi4-test clean
+.PHONY: all configure build run test test-arch rpi4-deploy rpi4-netboot rpi4-boot rpi4-console rpi4-reset rpi4-ping rpi4-test clean
 
 all: build
 
@@ -88,21 +97,27 @@ test:
 	$(MAKE) ARCH=x86_64 BOARD=pc99 build
 	python3 tests/qemu_smoke.py aarch64 x86_64
 
-rpi4-netboot:
+rpi4-deploy:
 	$(MAKE) ARCH=aarch64 BOARD=rpi4 RPI4_MEMORY=$(RPI4_MEMORY) build
-	@mkdir -p "$(RPI4_TFTP_DIR)"
-	cp build/aarch64-rpi4/kernel8.img "$(RPI4_TFTP_DIR)/kernel8.img.tmp"
-	mv -f "$(RPI4_TFTP_DIR)/kernel8.img.tmp" "$(RPI4_TFTP_DIR)/kernel8.img"
-	@echo "Deployed build/aarch64-rpi4/kernel8.img -> $(RPI4_TFTP_DIR)/kernel8.img"
-	@if [ -e "$(RPI4_CTL)" ]; then \
-		printf 'RESET\n' > "$(RPI4_CTL)"; \
-		echo "Pulsed Pi 4B RUN reset via $(RPI4_CTL)"; \
-	else \
-		echo "No control port at $(RPI4_CTL); power-cycle or run 'reboot' on the Pi 4B."; \
-	fi
+	python3 tools/rpi4_rig.py $(RPI4_RIG_ARGS) deploy
 
-rpi4-test: rpi4-netboot
-	python3 tests/rpi4_smoke.py --serial "$(RPI4_SERIAL)" --ctl "$(RPI4_CTL)" --no-initial-reset
+rpi4-netboot: rpi4-deploy
+	python3 tools/rpi4_rig.py $(RPI4_RIG_ARGS) reset
+
+rpi4-boot: rpi4-deploy
+	python3 tools/rpi4_rig.py $(RPI4_RIG_ARGS) boot
+
+rpi4-console:
+	python3 tools/rpi4_rig.py $(RPI4_RIG_ARGS) console
+
+rpi4-reset:
+	python3 tools/rpi4_rig.py $(RPI4_RIG_ARGS) reset
+
+rpi4-ping:
+	python3 tools/rpi4_rig.py $(RPI4_RIG_ARGS) ping
+
+rpi4-test: rpi4-deploy
+	python3 tools/rpi4_rig.py $(RPI4_RIG_ARGS) smoke -v
 
 clean:
 	rm -rf build
