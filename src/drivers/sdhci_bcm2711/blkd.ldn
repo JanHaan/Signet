@@ -490,6 +490,105 @@ public app_main: (ipc_buf: u64) -> none =
             end if
         end if
 
+        if op == ipc.op_create and arg1 == 0x53474E54 then
+            -- Safe 16 MiB type-0xDA partition creator (never touches existing partitions or GPT)
+            diag := sel4.read_u64(st + st_diag)
+            stage := diag & 0xFF
+            is_sdhc := sel4.read_u64(st + st_is_sdhc) <> 0
+            if stage == 9 then
+                rep_st = ipc.status_ok
+                rep_mr1 = sel4.read_u64(st + st_base_lba)
+                rep_mr2 = sel4.read_u64(st + st_max_secs)
+                rep_len = 3
+            elsif stage <> 8 then
+                rep_st = ipc.status_io_err
+                rep_mr1 = 1 -- no SD card or invalid MBR
+            else
+                mbr := ipc_buf + mbr_buf_off
+                if not sd_read_sector(0, is_sdhc, mbr) or sel4.read_u8(mbr + 510) <> u8(0x55) or sel4.read_u8(mbr + 511) <> u8(0xAA) then
+                    rep_st = ipc.status_io_err
+                    rep_mr1 = 1
+                else
+                    mut free_slot: u64 = 4
+                    mut max_end: u64 = 2048
+                    mut has_gpt: bool = false
+                    mut p: u64 = 0
+                    while p < 4 do
+                        ent := mbr + 446 + (p * 16)
+                        ptype := sel4.read_u8(ent + 4)
+                        lba := u64(sel4.read_u8(ent + 8)) | (u64(sel4.read_u8(ent + 9)) << 8) | (u64(sel4.read_u8(ent + 10)) << 16) | (u64(sel4.read_u8(ent + 11)) << 24)
+                        secs := u64(sel4.read_u8(ent + 12)) | (u64(sel4.read_u8(ent + 13)) << 8) | (u64(sel4.read_u8(ent + 14)) << 16) | (u64(sel4.read_u8(ent + 15)) << 24)
+                        if ptype == u8(0xEE) then
+                            has_gpt = true
+                        end if
+                        if ptype == u8(0) and lba == 0 and secs == 0 then
+                            if free_slot == 4 then
+                                free_slot = p
+                            end if
+                        else
+                            if lba + secs > max_end then
+                                max_end = lba + secs
+                            end if
+                        end if
+                        p = p + 1
+                    end while
+                    if has_gpt or free_slot == 4 then
+                        rep_st = ipc.status_io_err
+                        rep_mr1 = 2 -- GPT disk or no free MBR slot
+                    else
+                        new_lba := ((max_end + 2047) / 2048) * 2048
+                        new_secs: u64 = 32768 -- 16 MiB
+                        -- Verify the SD card has readable space at the end of the new partition
+                        if not sd_read_sector(new_lba + new_secs - 1, is_sdhc, payload) then
+                            rep_st = ipc.status_io_err
+                            rep_mr1 = 3 -- no unallocated space after existing partitions
+                            rep_mr2 = max_end
+                            rep_len = 3
+                        else
+                            -- Write MBR entry for free_slot (leave all other entries untouched)
+                            ent := mbr + 446 + (free_slot * 16)
+                            sel4.write_u8(ent + 0, u8(0))
+                            sel4.write_u8(ent + 1, u8(0xFE))
+                            sel4.write_u8(ent + 2, u8(0xFF))
+                            sel4.write_u8(ent + 3, u8(0xFF))
+                            sel4.write_u8(ent + 4, mbr_signet_type)
+                            sel4.write_u8(ent + 5, u8(0xFE))
+                            sel4.write_u8(ent + 6, u8(0xFF))
+                            sel4.write_u8(ent + 7, u8(0xFF))
+                            sel4.write_u8(ent + 8, u8(new_lba & 0xFF))
+                            sel4.write_u8(ent + 9, u8((new_lba >> 8) & 0xFF))
+                            sel4.write_u8(ent + 10, u8((new_lba >> 16) & 0xFF))
+                            sel4.write_u8(ent + 11, u8((new_lba >> 24) & 0xFF))
+                            sel4.write_u8(ent + 12, u8(new_secs & 0xFF))
+                            sel4.write_u8(ent + 13, u8((new_secs >> 8) & 0xFF))
+                            sel4.write_u8(ent + 14, u8((new_secs >> 16) & 0xFF))
+                            sel4.write_u8(ent + 15, u8((new_secs >> 24) & 0xFF))
+                            if not sd_write_sector(0, is_sdhc, mbr) then
+                                rep_st = ipc.status_io_err
+                                rep_mr1 = 4 -- MBR write failed
+                            else
+                                -- Zero first 8 sectors of new 0xDA partition for clean gefs format
+                                mut z: u64 = 0
+                                while z < blk_sector_size do
+                                    sel4.write_u8(payload + z, u8(0))
+                                    z = z + 1
+                                end while
+                                mut zs: u64 = 0
+                                while zs < 8 do
+                                    _ = sd_write_sector(new_lba + zs, is_sdhc, payload)
+                                    zs = zs + 1
+                                end while
+                                rep_st = ipc.status_ok
+                                rep_mr1 = new_lba
+                                rep_mr2 = new_secs
+                                rep_len = 3
+                            end if
+                        end if
+                    end if
+                end if
+            end if
+        end if
+
         if op == ipc.op_stat then
             rep_st = ipc.status_ok
             rep_mr1 = stat_kind_device

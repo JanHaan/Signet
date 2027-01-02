@@ -725,6 +725,7 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
         ipc.console_write(ipc_buf, cap_console, "  wait <job>              wait for & reap background job\n")
         ipc.console_write(ipc_buf, cap_console, "  blk-read <sec>          read persistent sector via blkd\n")
         ipc.console_write(ipc_buf, cap_console, "  blk-write <sec> <txt>   write persistent sector via blkd\n")
+        ipc.console_write(ipc_buf, cap_console, "  sd-mkpart               create 16 MiB 0xDA gefs partition on SD (RPi4)\n")
         ipc.console_write(ipc_buf, cap_console, "  host-ls                 list live host directory via 9pd (/host)\n")
         ipc.console_write(ipc_buf, cap_console, "  host-cat <file>         read live host file via 9pd (/host)\n")
         ipc.console_write(ipc_buf, cap_console, "  reboot                  clean hardware reboot (RPi4 PM / PSCI / x86 CF9)\n")
@@ -864,6 +865,29 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
         ipc.console_write(ipc_buf, cap_console, "Rebooting...\n")
         tag := sel4.msg_info_new(0, 0, 0, 2)
         sel4.syscall_raw(sel4.sys_call, cap_procmgr, tag, ipc.op_reboot, 0, 0, 0, scratch)
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "sd-mkpart") then
+        tag := sel4.msg_info_new(0, 0, 0, 2)
+        sel4.syscall_raw(sel4.sys_call, cap_blk, tag, ipc.op_create, 0x53474E54, 0, 0, scratch)
+        st_mk := sel4.read_u64(scratch + 16)
+        if st_mk == ipc.status_ok then
+            ipc.console_write(ipc_buf, cap_console, "sd-mkpart ok (16 MiB 0xDA partition ready; run 'reboot' to mount persistent gefs)\n")
+        else
+            reason := sel4.read_u64(scratch + 24)
+            if reason == 1 then
+                ipc.console_write(ipc_buf, cap_console, "sd-mkpart failed: no SD card or invalid MBR\n")
+            elsif reason == 2 then
+                ipc.console_write(ipc_buf, cap_console, "sd-mkpart failed: GPT disk or no free MBR slot\n")
+            elsif reason == 3 then
+                ipc.console_write(ipc_buf, cap_console, "sd-mkpart failed: no unallocated space after existing partitions\n")
+            elsif reason == 4 then
+                ipc.console_write(ipc_buf, cap_console, "sd-mkpart failed: MBR write error\n")
+            else
+                ipc.console_write(ipc_buf, cap_console, "sd-mkpart unsupported on this block driver\n")
+            end if
+        end if
         return
     end if
 
