@@ -17,6 +17,10 @@ import signet/lib/sring
 pl011_vaddr: u64 = 0x30000000
 pl011_reg_dr: u64 = 0x00
 pl011_reg_fr: u64 = 0x18
+pl011_reg_ibrd: u64 = 0x24
+pl011_reg_fbrd: u64 = 0x28
+pl011_reg_lcrh: u64 = 0x2C
+pl011_reg_cr: u64 = 0x30
 pl011_reg_imsc: u64 = 0x38
 pl011_reg_icr: u64 = 0x44
 pl011_fr_rxfe: u32 = 0x10
@@ -53,8 +57,14 @@ public app_main: (ipc_buf: u64) -> none =
     sring_meta := ipc_buf + 0xA00
     sring.init(sring_meta)
 
-    -- Enable PL011 RX + RX-timeout interrupts and acknowledge IRQ 33 at GIC
-    sel4.mmio_write_u32(pl011_vaddr + pl011_reg_icr, pl011_irq_rx_rt)
+    -- Initialize PL011 hardware (115200 8N1 for 48 MHz BCM2711 UART clock;
+    -- harmless on QEMU virt) and enable RX + RX-timeout interrupts.
+    sel4.mmio_write_u32(pl011_vaddr + pl011_reg_cr, u32(0))
+    sel4.mmio_write_u32(pl011_vaddr + pl011_reg_icr, u32(0x7FF))
+    sel4.mmio_write_u32(pl011_vaddr + pl011_reg_ibrd, u32(26))
+    sel4.mmio_write_u32(pl011_vaddr + pl011_reg_fbrd, u32(3))
+    sel4.mmio_write_u32(pl011_vaddr + pl011_reg_lcrh, u32(0x70))
+    sel4.mmio_write_u32(pl011_vaddr + pl011_reg_cr, u32(0x301))
     sel4.mmio_write_u32(pl011_vaddr + pl011_reg_imsc, pl011_irq_rx_rt)
     _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
 

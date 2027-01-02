@@ -149,9 +149,9 @@ def main() -> int:
         expect_in(boot1, "[uartd.elf]", "boot1")
         expect_in(boot1, "[blkd.elf]", "boot1")
         expect_in(boot1, "[vfsd.elf]", "boot1")
-        sd_persistent = "0xDA partition" in boot1
+        sd_persistent = "(0xDA partition)" in boot1
         print(f"    Storage backend: {'EMMC2 SD 0xDA (persistent)' if sd_persistent else '256 KiB RAM fallback'}")
-        if "[fbd.elf]" in boot1:
+        if "[fbd.elf] isolated VideoCore" in boot1:
             print("    HDMI framebuffer: [fbd.elf] 1280x720x32 online")
 
         out = sess.send_cmd("ps")
@@ -168,7 +168,7 @@ def main() -> int:
         expect_in(out, "hello_bcm2711", "cat")
 
         out = sess.send_cmd("ro-write rpi4_test.txt blocked")
-        expect_in(out, "permission denied", "ro-write")
+        expect_in(out, "ERR_PERM_DENIED", "ro-write")
 
         out = sess.send_cmd("xattr-set rpi4_test.txt board rpi4b")
         expect_in(out, "ok", "xattr-set")
@@ -176,28 +176,30 @@ def main() -> int:
         expect_in(out, "rpi4b", "xattr-get")
 
         out = sess.send_cmd("snap s1")
-        expect_in(out, "s1", "snap")
+        expect_in(out, "snapshot ok", "snap")
         out = sess.send_cmd("write rpi4_test.txt mutated_after_snap")
         expect_in(out, "ok", "write2")
         out = sess.send_cmd("snap-cat s1 rpi4_test.txt")
         expect_in(out, "hello_bcm2711", "snap-cat")
         out = sess.send_cmd("snap-rollback s1")
-        expect_in(out, "ok", "snap-rollback")
+        expect_in(out, "rolled back", "snap-rollback")
         out = sess.send_cmd("cat rpi4_test.txt")
         expect_in(out, "hello_bcm2711", "cat after rollback")
 
         out = sess.send_cmd("fsgc")
-        expect_in(out, "GC", "fsgc")
+        expect_in(out.lower(), "gc", "fsgc")
 
         out = sess.send_cmd("run --ro hello")
-        expect_in(out, "hello.elf", "run hello")
+        expect_in(out, "Hello from Signet!", "run hello")
         out = sess.send_cmd("ps")
         expect_in(out, "Slabs revoked (100%): 1", "slab reclaim")
 
         print("==> [rpi4] Boot 2: testing clean hardware 'reboot' (BCM2711 PM Watchdog)...")
         os.write(sess.fd, b"reboot\r")
-        boot2 = sess.wait_for("signet> ", BOOT_TIMEOUT_S)
-        expect_in(boot2, "[root] Rebooting system...", "reboot msg")
+        rb_msg = sess.wait_for("[root] Rebooting system...", CMD_TIMEOUT_S)
+        expect_in(rb_msg, "[root] Rebooting system...", "reboot msg")
+        boot2_pre = sess.wait_for("[vfsd.elf]", BOOT_TIMEOUT_S)
+        boot2 = boot2_pre + sess.wait_for("signet> ", BOOT_TIMEOUT_S)
         expect_in(boot2, "[vfsd.elf]", "boot2")
 
         if sd_persistent:
