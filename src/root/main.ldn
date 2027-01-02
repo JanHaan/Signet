@@ -31,6 +31,8 @@ public root_main: (bi: u64) -> none =
     ninep_ep := rootcore.alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
     vfs_ep := rootcore.alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
     procmgr_ep := rootcore.alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
+    sel4.write_u64(st + rootcore.st_vfs_ep, vfs_ep)
+    sel4.write_u64(st + rootcore.st_procmgr_ep, procmgr_ep)
 
     -- Allocate 3 shared pages (12 KiB) for the `vfsd <-> blkd` zero-copy `sring` VMO
     sring_caps_buf := ipc_buf + 0xBC0

@@ -53,6 +53,8 @@ public st_sysinfo_ep: u64 = 168
 public st_gpio_ep: u64 = 176
 public st_net_ep: u64 = 184
 public st_i2c_ep: u64 = 192
+public st_vfs_ep: u64 = 200
+public st_procmgr_ep: u64 = 208
 
 pool_off_cslots: u64 = 0x000
 pool_off_pid_cslots: u64 = 0x400

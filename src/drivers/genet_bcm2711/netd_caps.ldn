@@ -1,11 +1,19 @@
 -- Declarative `.signet.caps` manifest for `netd.elf` (BCM2711 GENET v5 Gigabit Ethernet).
 --   slot 1 = SERVICE_EP (receive-only endpoint for network requests)
 --   slot 2 = IRQ        (GIC SPI 157 = IRQ 189 RXDMA_DONE handler)
+--   slot 3 = SYSINFO    (`fbd` VideoCore Mailbox telemetry)
+--   slot 4 = RNG        (`rngd` hardware TRNG)
+--   slot 5 = PROCMGR    (`root` /ps & /caps)
+--   slot 6 = VFS        (`vfsd`, attenuated RO badge = 1 for HTTP /ls & /cat)
 link(symbol: "signet_caps_manifest")
-public signet_caps_manifest: [12]u32 = [
-    0x434E4753, 1, 2, 0,
-    1, 6, 1, 0,
-    2, 7, 3, 0
+public signet_caps_manifest: [28]u32 = [
+    0x434E4753, 1, 6, 0,
+    1,  6, 1, 0,
+    2,  7, 3, 0,
+    3, 13, 3, 0,
+    4, 12, 3, 0,
+    5,  4, 3, 0,
+    6,  2, 1, 0
 ]
 
 public main: () -> (code: i32) =

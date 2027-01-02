@@ -28,6 +28,10 @@ desc_buf_size: u64 = 2048
 
 cap_ep: u64 = 1
 cap_irq: u64 = 2
+cap_sysinfo: u64 = 3
+cap_rng: u64 = 4
+cap_procmgr: u64 = 5
+cap_vfs_ro: u64 = 6
 net_irq_badge: u64 = 0x800
 
 -- GENET v5 MMIO offsets
@@ -99,10 +103,13 @@ st_tftp_sport: u64 = 224
 st_tftp_want: u64 = 232
 st_tftp_got: u64 = 240 -- 0=waiting, 1=ok, 2=err
 st_tftp_len: u64 = 248
+st_tcp_iss: u64 = 256
+st_http_reqs: u64 = 264
 
 -- Scratch buffers inside `cfg_vaddr` (`0x32010000`, 4 KiB page)
 udp_build_off: u64 = 0x200 -- 512 B scratch for building DHCP/TFTP UDP payloads
 tftp_rx_off: u64 = 0x600   -- 512 B staging buffer for received TFTP DATA block
+http_tx_off: u64 = 0x900   -- 1400 B staging buffer for HTTP/1.0 responses
 
 read_be16: (addr_p: u64) -> (v: u64) =
     v = (u64(sel4.read_u8(addr_p)) << 8) | u64(sel4.read_u8(addr_p + 1))
@@ -392,7 +399,206 @@ send_dhcp_packet: (st: u64, is_request: bool) -> none =
     send_udp_frame(st, 0, 0, 0, 0xFFFFFFFF, 68, 67, buf, 300)
 end send_dhcp_packet
 
-handle_rx_frame: (st: u64, rx: u64, flen: u64) -> none =
+tcp_checksum: (src_ip: u64, dst_ip: u64, tcp_buf: u64, tcp_len: u64) -> (csum: u64) =
+    mut sum: u64 = ((src_ip >> 16) & 0xFFFF) + (src_ip & 0xFFFF) + ((dst_ip >> 16) & 0xFFFF) + (dst_ip & 0xFFFF) + 6 + tcp_len
+    mut i: u64 = 0
+    while i + 1 < tcp_len do
+        sum = sum + read_be16(tcp_buf + i)
+        i = i + 2
+    end while
+    if i < tcp_len then
+        sum = sum + (u64(sel4.read_u8(tcp_buf + i)) << 8)
+    end if
+    while (sum >> 16) <> 0 do
+        sum = (sum & 0xFFFF) + (sum >> 16)
+    end while
+    csum = (sum ^ 0xFFFF) & 0xFFFF
+end tcp_checksum
+
+send_tcp_frame: (st: u64, dst_mac_lo: u64, dst_mac_hi: u64, dst_ip: u64, src_port: u64, dst_port: u64, seq: u64, ack: u64, flags: u8, pay_buf: u64, pay_len: u64) -> none =
+    if pay_len > 1400 then
+        return
+    end if
+    tx := tx_buf_for_next(st)
+    mac_lo := sel4.read_u64(st + st_mac_lo)
+    mac_hi := sel4.read_u64(st + st_mac_hi)
+    my_ip := sel4.read_u64(st + st_ip_be)
+
+    -- Ethernet header (14 B)
+    mut i: u64 = 0
+    while i < 6 do
+        sel4.write_u8(tx + i, mac_byte(dst_mac_lo, dst_mac_hi, i))
+        sel4.write_u8(tx + 6 + i, mac_byte(mac_lo, mac_hi, i))
+        i = i + 1
+    end while
+    write_be16(tx + 12, 0x0800)
+
+    -- IPv4 header (20 B)
+    ip := tx + 14
+    tcp_len := 20 + pay_len
+    sel4.write_u8(ip + 0, u8(0x45))
+    sel4.write_u8(ip + 1, u8(0))
+    write_be16(ip + 2, 20 + tcp_len)
+    write_be16(ip + 4, (seq & 0xFFFF))
+    write_be16(ip + 6, 0x4000)
+    sel4.write_u8(ip + 8, u8(64))
+    sel4.write_u8(ip + 9, u8(6)) -- TCP
+    write_be16(ip + 10, 0)
+    write_be32(ip + 12, my_ip)
+    write_be32(ip + 16, dst_ip)
+    write_be16(ip + 10, ip_checksum(ip, 20))
+
+    -- TCP header (20 B, data offset = 5 words = 0x50)
+    tcp := tx + 34
+    write_be16(tcp + 0, src_port)
+    write_be16(tcp + 2, dst_port)
+    write_be32(tcp + 4, seq)
+    write_be32(tcp + 8, ack)
+    sel4.write_u8(tcp + 12, u8(0x50))
+    sel4.write_u8(tcp + 13, flags)
+    write_be16(tcp + 14, 4096) -- window
+    write_be16(tcp + 16, 0)    -- checksum placeholder
+    write_be16(tcp + 18, 0)    -- urgent ptr
+
+    i = 0
+    while i < pay_len do
+        sel4.write_u8(tcp + 20 + i, sel4.read_u8(pay_buf + i))
+        i = i + 1
+    end while
+    write_be16(tcp + 16, tcp_checksum(my_ip, dst_ip, tcp, tcp_len))
+    _ = genet_tx_frame(st, 34 + tcp_len)
+end send_tcp_frame
+
+http_copy_ipc_reply: (dst: u64, pos: u64, ipc_buf: u64, n: u64) -> (new_pos: u64) =
+    mut lim := n
+    if pos + lim > 1380 then
+        lim = 1380 - pos
+    end if
+    mut i: u64 = 0
+    while i < lim do
+        sel4.write_u8(dst + pos + i, sel4.read_u8(ipc_buf + ipc.payload_offset + i))
+        i = i + 1
+    end while
+    new_pos = pos + lim
+end http_copy_ipc_reply
+
+handle_http_get: (ipc_buf: u64, st: u64, req: u64, req_len: u64, out: u64) -> (out_len: u64) =
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+    hdr_ok: []u8 = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n"
+
+    if ipc.buf_starts_with(req, req_len, "GET / ") then
+        mut p := append_str(out, 0, hdr_ok)
+        p = append_str(out, p, "Signet Microkernel HTTP/1.0 Server (BCM2711 GENET v5, pure Landin)\n")
+        p = append_str(out, p, "Endpoints (attenuated read-only capabilities):\n")
+        p = append_str(out, p, "  GET /sysinfo     VideoCore Mailbox telemetry (temp/clock/MAC/rev)\n")
+        p = append_str(out, p, "  GET /rand        128-bit hardware TRNG (BCM2711 RNG200)\n")
+        p = append_str(out, p, "  GET /ps          live procmgr status & 256 KiB slab reclaims\n")
+        p = append_str(out, p, "  GET /caps        live /proc/caps process capability table\n")
+        p = append_str(out, p, "  GET /ls          list persistent gefs root directory (RO cap)\n")
+        p = append_str(out, p, "  GET /cat/<file>  read file from persistent gefs (RO cap)\n")
+        p = append_str(out, p, "  GET /net         GENET v5 Gigabit Ethernet stats\n")
+        out_len = p
+        return
+    end if
+
+    if ipc.buf_starts_with(req, req_len, "GET /sysinfo") then
+        mut p := append_str(out, 0, hdr_ok)
+        tag := sel4.msg_info_new(0, 0, 0, 2)
+        sel4.syscall_raw(sel4.sys_call, cap_sysinfo, tag, ipc.op_read, 0, 0, 0, scratch)
+        if sel4.read_u64(scratch + 16) == ipc.status_ok then
+            p = http_copy_ipc_reply(out, p, ipc_buf, sel4.read_u64(scratch + 24))
+        end if
+        out_len = p
+        return
+    end if
+
+    if ipc.buf_starts_with(req, req_len, "GET /rand") then
+        mut p := append_str(out, 0, hdr_ok)
+        tag := sel4.msg_info_new(0, 0, 0, 2)
+        sel4.syscall_raw(sel4.sys_call, cap_rng, tag, ipc.op_read, 16, 0, 0, scratch)
+        if sel4.read_u64(scratch + 16) == ipc.status_ok then
+            n := sel4.read_u64(scratch + 24)
+            mut i: u64 = 0
+            while i < n and i < 32 do
+                p = append_hex_byte(out, p, u64(sel4.read_u8(ipc_buf + ipc.payload_offset + i)))
+                i = i + 1
+            end while
+            p = append_str(out, p, "\n")
+        end if
+        out_len = p
+        return
+    end if
+
+    if ipc.buf_starts_with(req, req_len, "GET /ps") then
+        mut p := append_str(out, 0, hdr_ok)
+        tag := sel4.msg_info_new(0, 0, 0, 2)
+        sel4.syscall_raw(sel4.sys_call, cap_procmgr, tag, ipc.op_ps, 0, 0, 0, scratch)
+        if sel4.read_u64(scratch + 16) == ipc.status_ok then
+            p = http_copy_ipc_reply(out, p, ipc_buf, sel4.read_u64(scratch + 24))
+        end if
+        out_len = p
+        return
+    end if
+
+    if ipc.buf_starts_with(req, req_len, "GET /caps") then
+        mut p := append_str(out, 0, hdr_ok)
+        tag := sel4.msg_info_new(0, 0, 0, 2)
+        sel4.syscall_raw(sel4.sys_call, cap_procmgr, tag, ipc.op_caps, 0, 0, 0, scratch)
+        if sel4.read_u64(scratch + 16) == ipc.status_ok then
+            p = http_copy_ipc_reply(out, p, ipc_buf, sel4.read_u64(scratch + 24))
+        end if
+        out_len = p
+        return
+    end if
+
+    if ipc.buf_starts_with(req, req_len, "GET /ls") then
+        mut p := append_str(out, 0, hdr_ok)
+        tag := sel4.msg_info_new(0, 0, 0, 2)
+        sel4.syscall_raw(sel4.sys_call, cap_vfs_ro, tag, ipc.op_list, 0, 0, 0, scratch)
+        if sel4.read_u64(scratch + 16) == ipc.status_ok then
+            p = http_copy_ipc_reply(out, p, ipc_buf, sel4.read_u64(scratch + 24))
+        end if
+        out_len = p
+        return
+    end if
+
+    if ipc.buf_starts_with(req, req_len, "GET /net") then
+        mut p := append_str(out, 0, hdr_ok)
+        p = p + format_net_stat(st, out + p)
+        out_len = p
+        return
+    end if
+
+    if ipc.buf_starts_with(req, req_len, "GET /cat/") then
+        -- Extract filename up to space/CR/LF
+        mut flen: u64 = 0
+        mut scan_done: bool = false
+        while (9 + flen) < req_len and flen < 64 and not scan_done do
+            c := sel4.read_u8(req + 9 + flen)
+            if c == u8(32) or c == u8(13) or c == u8(10) then
+                scan_done = true
+            else
+                sel4.write_u8(ipc_buf + ipc.payload_offset + flen, c)
+                flen = flen + 1
+            end if
+        end while
+        tag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(flen))
+        sel4.syscall_raw(sel4.sys_call, cap_vfs_ro, tag, ipc.op_read, flen, 0, 0, scratch)
+        if sel4.read_u64(scratch + 16) == ipc.status_ok then
+            mut p := append_str(out, 0, hdr_ok)
+            p = http_copy_ipc_reply(out, p, ipc_buf, sel4.read_u64(scratch + 24))
+            p = append_str(out, p, "\n")
+            out_len = p
+        else
+            out_len = append_str(out, 0, "HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nfile not found\n")
+        end if
+        return
+    end if
+
+    out_len = append_str(out, 0, "HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nnot found (try GET /)\n")
+end handle_http_get
+
+handle_rx_frame: (ipc_buf: u64, st: u64, rx: u64, flen: u64, allow_http: bool) -> none =
     if flen < 42 then
         return
     end if
@@ -570,6 +776,54 @@ handle_rx_frame: (st: u64, rx: u64, flen: u64) -> none =
             return
         end if
 
+        -- TCP (proto 6): HTTP/1.0 server on port 80
+        if proto == u8(6) and dst_ip == my_ip then
+            tcp := ip + ihl
+            total_ip_len := read_be16(ip + 2)
+            if total_ip_len < ihl + 20 or (14 + total_ip_len) > flen then
+                return
+            end if
+            tcp_len := total_ip_len - ihl
+            src_port := read_be16(tcp + 0)
+            dst_port := read_be16(tcp + 2)
+            if dst_port <> 80 then
+                return
+            end if
+            tseq := read_be32(tcp + 4)
+            tack := read_be32(tcp + 8)
+            doff := u64(sel4.read_u8(tcp + 12) >> u8(4)) * 4
+            flags := sel4.read_u8(tcp + 13)
+            if doff < 20 or doff > tcp_len then
+                return
+            end if
+            src_mac_lo := u64(sel4.read_u8(rx + 6)) | (u64(sel4.read_u8(rx + 7)) << 8) | (u64(sel4.read_u8(rx + 8)) << 16) | (u64(sel4.read_u8(rx + 9)) << 24)
+            src_mac_hi := u64(sel4.read_u8(rx + 10)) | (u64(sel4.read_u8(rx + 11)) << 8)
+            pay_len := tcp_len - doff
+
+            -- 1. SYN (not ACK) -> SYN|ACK
+            if (flags & u8(0x12)) == u8(0x02) then
+                iss := (sel4.read_u64(st + st_tcp_iss) + 0x10001) & 0xFFFFFFFF
+                sel4.write_u64(st + st_tcp_iss, iss)
+                send_tcp_frame(st, src_mac_lo, src_mac_hi, src_ip, 80, src_port, iss, (tseq + 1) & 0xFFFFFFFF, u8(0x12), 0, 0)
+                return
+            end if
+
+            -- 2. HTTP request payload -> single-shot HTTP/1.0 response with FIN|PSH|ACK
+            if pay_len > 0 and (flags & u8(0x10)) <> u8(0) and allow_http then
+                out := cfg_vaddr + http_tx_off
+                olen := handle_http_get(ipc_buf, st, tcp + doff, pay_len, out)
+                send_tcp_frame(st, src_mac_lo, src_mac_hi, src_ip, 80, src_port, tack, (tseq + pay_len) & 0xFFFFFFFF, u8(0x19), out, olen)
+                sel4.write_u64(st + st_http_reqs, sel4.read_u64(st + st_http_reqs) + 1)
+                return
+            end if
+
+            -- 3. FIN -> ACK
+            if (flags & u8(0x01)) <> u8(0) then
+                send_tcp_frame(st, src_mac_lo, src_mac_hi, src_ip, 80, src_port, tack, (tseq + 1) & 0xFFFFFFFF, u8(0x10), 0, 0)
+            end if
+            return
+        end if
+
         if proto <> u8(1) or dst_ip <> my_ip then
             return
         end if
@@ -627,7 +881,7 @@ handle_rx_frame: (st: u64, rx: u64, flen: u64) -> none =
     end if
 end handle_rx_frame
 
-genet_drain_rx: (st: u64) -> none =
+genet_drain_rx: (ipc_buf: u64, st: u64, allow_http: bool) -> none =
     pidx := u64(sel4.mmio_read_u32(genet_vaddr + rdma_ring16_base + 0x08) & u32(0xFFFF))
     mut cidx := sel4.read_u64(st + st_rx_cidx)
     while cidx <> pidx do
@@ -639,7 +893,7 @@ genet_drain_rx: (st: u64) -> none =
         rx_buf := dma_vaddr + (slot * desc_buf_size)
         sel4.write_u64(st + st_rx_pkts, sel4.read_u64(st + st_rx_pkts) + 1)
         if flen >= 14 and flen <= 1522 then
-            handle_rx_frame(st, rx_buf, flen)
+            handle_rx_frame(ipc_buf, st, rx_buf, flen, allow_http)
         end if
         cidx = (cidx + 1) & 0xFFFF
     end while
@@ -672,6 +926,8 @@ genet_init: (st: u64) -> none =
     sel4.write_u64(st + st_udp_echoes, 0)
     sel4.write_u64(st + st_tftp_sport, 49152)
     sel4.write_u64(st + st_tftp_want, 0)
+    sel4.write_u64(st + st_tcp_iss, 0x12345678)
+    sel4.write_u64(st + st_http_reqs, 0)
 
     -- 1. Disable DMA & mask interrupts
     sel4.mmio_write_u32(genet_vaddr + rdma_ctrl, u32(0))
@@ -881,7 +1137,9 @@ format_net_stat: (st: u64, dst: u64) -> (len: u64) =
     p = append_dec(dst, p, sel4.read_u64(st + st_icmp_replies))
     p = append_str(dst, p, " / ")
     p = append_dec(dst, p, sel4.read_u64(st + st_udp_echoes))
-    p = append_str(dst, p, " echoes\n")
+    p = append_str(dst, p, " echoes | HTTP: ")
+    p = append_dec(dst, p, sel4.read_u64(st + st_http_reqs))
+    p = append_str(dst, p, "\n")
     len = p
 end format_net_stat
 
@@ -893,7 +1151,7 @@ do_dhcp: (st: u64) -> (ok: bool) =
     send_dhcp_packet(st, false) -- DISCOVER
     mut tries: u64 = 0
     while tries < 400000 and sel4.read_u64(st + st_dhcp_state) == 1 do
-        genet_drain_rx(st)
+        genet_drain_rx(0, st, false)
         tries = tries + 1
     end while
     if sel4.read_u64(st + st_dhcp_state) <> 2 then
@@ -904,7 +1162,7 @@ do_dhcp: (st: u64) -> (ok: bool) =
     send_dhcp_packet(st, true) -- REQUEST
     tries = 0
     while tries < 400000 and sel4.read_u64(st + st_dhcp_state) == 3 do
-        genet_drain_rx(st)
+        genet_drain_rx(0, st, false)
         tries = tries + 1
     end while
     if sel4.read_u64(st + st_dhcp_state) == 4 then
@@ -925,7 +1183,7 @@ do_tftp_get: (st: u64, fname_buf: u64, fname_len: u64, out_buf: u64) -> (ok: boo
         send_arp_request(st, srv_ip)
         mut tries: u64 = 0
         while tries < 200000 and sel4.read_u64(st + st_arp_ip) <> srv_ip do
-            genet_drain_rx(st)
+            genet_drain_rx(0, st, false)
             tries = tries + 1
         end while
         if sel4.read_u64(st + st_arp_ip) <> srv_ip then
@@ -963,7 +1221,7 @@ do_tftp_get: (st: u64, fname_buf: u64, fname_len: u64, out_buf: u64) -> (ok: boo
 
     mut tries: u64 = 0
     while tries < 400000 and sel4.read_u64(st + st_tftp_got) == 0 do
-        genet_drain_rx(st)
+        genet_drain_rx(0, st, false)
         tries = tries + 1
     end while
     sel4.write_u64(st + st_tftp_want, 0)
@@ -989,7 +1247,7 @@ do_ping: (st: u64, target_ip: u64) -> (ok: bool, ttl: u64, polls: u64) =
         send_arp_request(st, target_ip)
         mut tries: u64 = 0
         while tries < 200000 and sel4.read_u64(st + st_arp_ip) <> target_ip do
-            genet_drain_rx(st)
+            genet_drain_rx(0, st, false)
             tries = tries + 1
         end while
         if sel4.read_u64(st + st_arp_ip) <> target_ip then
@@ -1005,7 +1263,7 @@ do_ping: (st: u64, target_ip: u64) -> (ok: bool, ttl: u64, polls: u64) =
     send_icmp_echo(st, target_ip, sel4.read_u64(st + st_arp_mac_lo), sel4.read_u64(st + st_arp_mac_hi), seq)
     mut tries: u64 = 0
     while tries < 300000 and sel4.read_u64(st + st_ping_got) == 0 do
-        genet_drain_rx(st)
+        genet_drain_rx(0, st, false)
         tries = tries + 1
     end while
     if sel4.read_u64(st + st_ping_got) <> 0 then
@@ -1041,13 +1299,13 @@ public app_main: (ipc_buf: u64) -> none =
         badge := sel4.read_u64(scratch + 0)
         if (badge & net_irq_badge) <> 0 then
             sel4.mmio_write_u32(genet_vaddr + reg_intrl2_clear, irq_rxdma_done)
-            genet_drain_rx(st)
+            genet_drain_rx(ipc_buf, st, true)
             _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
         else
             op := sel4.read_u64(scratch + 16)
             arg1 := sel4.read_u64(scratch + 24)
             arg2 := sel4.read_u64(scratch + 32)
-            genet_drain_rx(st)
+            genet_drain_rx(ipc_buf, st, false)
 
             rep_st = ipc.status_invalid_op
             rep_mr1 = 0

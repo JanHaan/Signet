@@ -238,22 +238,28 @@ public boot_drivers: (st: u64, bi: u64, tar_start: u64, tar_end: u64, uart_ep: u
     --   5. `0xFE201000` PL011 UART0       -> `uartd.elf`
     --   6. `0xFE340000` EMMC2 SDHCI 3.0   -> `blkd.elf`
 
-    -- Pre-load `netd.elf` (suspended) and map `0xFD580000` (16 pages) + GIC SPI 157 (IRQ 189)
+    -- Pre-load `netd.elf` (suspended) after `fb_ep` & `rng_ep` are registered so
+    -- `.signet.caps` mints its attenuated RO VFS, procmgr, sysinfo, and rng caps.
     net_ep := rootcore.alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
     sel4.write_u64(st + rootcore.st_net_ep, net_ep)
+    fb_ep := rootcore.alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
+    sel4.write_u64(st + rootcore.st_sysinfo_ep, fb_ep)
+    rng_ep := rootcore.alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
+    sel4.write_u64(st + rootcore.st_rng_ep, rng_ep)
+
     net_irq := rootcore.alloc_slot(st)
     rootcore.check_err("irq_get_genet", sel4.irq_control_get(ipc_buf, genet_irq, sel4.cap_init_cnode, net_irq, sel4.cspace_depth_root))
     net_ntfn := rootcore.alloc_object(st, sel4.obj_notification, sel4.obj_notification_bits)
     net_ntfn_badged := rootcore.alloc_slot(st)
     rootcore.check_err("mint_net_ntfn", sel4.cnode_mint(ipc_buf, sel4.cap_init_cnode, net_ntfn_badged, sel4.cspace_depth_root, sel4.cap_init_cnode, net_ntfn, sel4.cspace_depth_root, sel4.rights_all, genet_irq_badge))
     rootcore.check_err("irq_set_net", sel4.irq_handler_set_notification(ipc_buf, net_irq, net_ntfn_badged))
-    t_net := rootcore.load_elf_manifest(st, netd_elf, net_ep, net_irq, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+    vfs_ep_ro := sel4.read_u64(st + rootcore.st_vfs_ep)
+    pm_ep := sel4.read_u64(st + rootcore.st_procmgr_ep)
+    t_net := rootcore.load_elf_manifest(st, netd_elf, net_ep, net_irq, 0, vfs_ep_ro, pm_ep, 0, 0, 0, 0, 0, ipc.cap_right_ro, false)
     net_vs := sel4.read_u64(st + rootcore.st_last_vspace)
     net_mmio_ok := map_device_range(st, bi, genet_paddr, genet_pages, net_vs, genet_vaddr)
 
-    -- Pre-load `fbd.elf` (suspended) and map `0xFE00B000` first
-    fb_ep := rootcore.alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
-    sel4.write_u64(st + rootcore.st_sysinfo_ep, fb_ep)
+    -- Pre-load `fbd.elf` (suspended) and map `0xFE00B000`
     t_fb := rootcore.load_elf_manifest(st, fbd_elf, fb_ep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
     fb_vs := sel4.read_u64(st + rootcore.st_last_vspace)
     mbox_ok := map_device_range(st, bi, mbox_paddr, 1, fb_vs, mbox_vaddr)
@@ -264,8 +270,6 @@ public boot_drivers: (st: u64, bi: u64, tar_start: u64, tar_end: u64, uart_ep: u
     end if
 
     -- Pre-load `rngd.elf` (suspended) and map `0xFE104000`
-    rng_ep := rootcore.alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
-    sel4.write_u64(st + rootcore.st_rng_ep, rng_ep)
     t_rng := rootcore.load_elf_manifest(st, rngd_elf, rng_ep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
     rng_vs := sel4.read_u64(st + rootcore.st_last_vspace)
     rng_ok := map_device_range(st, bi, rng_paddr, 1, rng_vs, rng_vaddr)
