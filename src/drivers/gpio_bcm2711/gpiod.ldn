@@ -1,0 +1,138 @@
+--  Signet Isolated Hardware Driver: BCM2711 GPIO & ACT-LED (`src/drivers/gpio_bcm2711/gpiod.ldn`).
+--
+--  Runs in its own isolated ARMv8 W^X VSpace on Raspberry Pi 4B with:
+--    - `0x31000000`: BCM2711 GPIO MMIO (`0xFE200000`, uncached Device-nGnRnE)
+--
+--  On startup, configures GPIO 14/15 to ALT0 (PL011 UART0) + RX pull-up, then
+--  enforces a strict safety policy: user writes to GPIO 14/15 are rejected with
+--  `status_perm_denied` so no unprivileged app can break the serial console.
+--
+--  IPC Protocol (`cap_ep = 1`):
+--    - `op_read(arg1 = pin)`:         returns `(status_ok, level)` (`0` or `1`)
+--    - `op_write(arg1 = pin, arg2)`:  `arg2 = 0` output LOW, `1` output HIGH,
+--                                     `2` set as input. Allowed: `0..27` (excl.
+--                                     `14, 15`) and `42` (Pi 4B green ACT LED).
+--    - `op_stat`:                     returns `(status_ok, stat_kind_device, act_led_level)`
+import signet/lib/sel4
+import signet/lib/ipc
+
+gpio_vaddr: u64 = 0x31000000
+reg_gpfsel0: u64 = 0x00
+reg_gpfsel1: u64 = 0x04
+reg_gpset0: u64 = 0x1C
+reg_gpclr0: u64 = 0x28
+reg_gplev0: u64 = 0x34
+reg_pup_pdn0: u64 = 0xE4
+
+pin_act_led: u64 = 42
+cap_ep: u64 = 1
+stat_kind_device: u64 = 3
+
+pin_allowed_write: (pin: u64) -> (ok: bool) =
+    if pin == 14 or pin == 15 then
+        ok = false
+        return
+    end if
+    if pin <= 27 or pin == pin_act_led then
+        ok = true
+        return
+    end if
+    ok = false
+end pin_allowed_write
+
+gpio_set_func: (pin: u64, func: u32) -> none =
+    reg_off := reg_gpfsel0 + ((pin / 10) * 4)
+    shift := u32((pin % 10) * 3)
+    cur := sel4.mmio_read_u32(gpio_vaddr + reg_off)
+    mask := u32(7) << shift
+    next := (cur & (mask ^ u32(0xFFFFFFFF))) | ((func & u32(7)) << shift)
+    sel4.mmio_write_u32(gpio_vaddr + reg_off, next)
+    sel4.dsb_sy()
+end gpio_set_func
+
+gpio_read_level: (pin: u64) -> (lvl: u64) =
+    reg_off := reg_gplev0 + ((pin / 32) * 4)
+    bit := u32(pin % 32)
+    val := sel4.mmio_read_u32(gpio_vaddr + reg_off)
+    if (val & (u32(1) << bit)) <> u32(0) then
+        lvl = 1
+    else
+        lvl = 0
+    end if
+end gpio_read_level
+
+gpio_write_level: (pin: u64, high: bool) -> none =
+    bit := u32(pin % 32)
+    bank_off := (pin / 32) * 4
+    if high then
+        sel4.mmio_write_u32(gpio_vaddr + reg_gpset0 + bank_off, u32(1) << bit)
+    else
+        sel4.mmio_write_u32(gpio_vaddr + reg_gpclr0 + bank_off, u32(1) << bit)
+    end if
+    sel4.dsb_sy()
+end gpio_write_level
+
+link(symbol: "app_main")
+public app_main: (ipc_buf: u64) -> none =
+    scratch := ipc_buf + sel4.ipc_scratch_offset
+
+    -- Configure GPIO 14/15 -> ALT0 (PL011 UART0) + GPIO 15 RX pull-up
+    gpfsel1 := sel4.mmio_read_u32(gpio_vaddr + reg_gpfsel1)
+    sel4.mmio_write_u32(gpio_vaddr + reg_gpfsel1, (gpfsel1 & u32(0xFFFC0FFF)) | u32(0x00024000))
+    pup0 := sel4.mmio_read_u32(gpio_vaddr + reg_pup_pdn0)
+    sel4.mmio_write_u32(gpio_vaddr + reg_pup_pdn0, (pup0 & u32(0x0FFFFFFF)) | u32(0x40000000))
+    sel4.dsb_sy()
+
+    -- Configure GPIO 42 (ACT LED) as output
+    gpio_set_func(pin_act_led, u32(1))
+
+    sel4.syscall_raw(sel4.sys_recv, cap_ep, 0, 0, 0, 0, 0, scratch)
+    while true do
+        op := sel4.read_u64(scratch + 16)
+        arg1 := sel4.read_u64(scratch + 24)
+        arg2 := sel4.read_u64(scratch + 32)
+
+        mut rep_st: u64 = ipc.status_invalid_op
+        mut rep_mr1: u64 = 0
+        mut rep_mr2: u64 = 0
+        mut rep_len: u64 = 2
+
+        if op == ipc.op_read then
+            if arg1 <= 57 then
+                rep_st = ipc.status_ok
+                rep_mr1 = gpio_read_level(arg1)
+            else
+                rep_st = ipc.status_invalid_op
+            end if
+        end if
+
+        if op == ipc.op_write then
+            if not pin_allowed_write(arg1) then
+                rep_st = ipc.status_perm_denied
+            else
+                if arg2 == 2 then
+                    gpio_set_func(arg1, u32(0)) -- input
+                else
+                    gpio_set_func(arg1, u32(1)) -- output
+                    gpio_write_level(arg1, arg2 <> 0)
+                end if
+                rep_st = ipc.status_ok
+                rep_mr1 = gpio_read_level(arg1)
+            end if
+        end if
+
+        if op == ipc.op_stat then
+            rep_st = ipc.status_ok
+            rep_mr1 = stat_kind_device
+            rep_mr2 = gpio_read_level(pin_act_led)
+            rep_len = 3
+        end if
+
+        rep_tag := sel4.msg_info_new(0, 0, 0, rep_len)
+        sel4.syscall_raw(sel4.sys_reply_recv, cap_ep, rep_tag, rep_st, rep_mr1, rep_mr2, 0, scratch)
+    end while
+end app_main
+
+public main: () -> (code: i32) =
+    code = 0
+end main

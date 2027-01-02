@@ -10,9 +10,9 @@ import signet/lib/tar
 import signet/lib/rootcore
 
 gpio_paddr: u64 = 0xFE200000
-gpio_vaddr: u64 = 0x34000000
-gpio_gpfsel1_off: u64 = 0x04
-gpio_pup_pdn0_off: u64 = 0xE4
+gpio_vaddr: u64 = 0x31000000
+rng_paddr: u64 = 0xFE104000
+rng_vaddr: u64 = 0x31000000
 dev_ut_watermarks_off: u64 = 0xC00 -- up to 128 u64 watermarks in root ipc_buf
 
 pl011_paddr: u64 = 0xFE201000
@@ -173,17 +173,21 @@ public boot_drivers: (st: u64, bi: u64, tar_start: u64, tar_end: u64, uart_ep: u
     uartd_elf := tar.find(tar_start, tar_end, "uartd.elf")
     blkd_elf := tar.find(tar_start, tar_end, "blkd.elf")
     fbd_elf := tar.find(tar_start, tar_end, "fbd.elf")
+    rngd_elf := tar.find(tar_start, tar_end, "rngd.elf")
+    gpiod_elf := tar.find(tar_start, tar_end, "gpiod.elf")
 
     -- Map BCM2711 MMIO pages in strictly ascending physical address order so
     -- peripherals sharing a single device untyped (`0xFE000000..`) retype cleanly:
-    --   1. `0xFE00B000` VideoCore Mailbox -> `fbd.elf`
+    --   1. `0xFE00B000` VideoCore Mailbox -> `fbd.elf` (HDMI + sysinfo telemetry)
     --   2. `0xFE100000` PM Watchdog       -> `root` (hardware `reboot`)
-    --   3. `0xFE200000` GPIO              -> `root` (GPIO 14/15 ALT0 pinmux)
-    --   4. `0xFE201000` PL011 UART0       -> `uartd.elf`
-    --   5. `0xFE340000` EMMC2 SDHCI 3.0   -> `blkd.elf`
+    --   3. `0xFE104000` RNG200 TRNG       -> `rngd.elf`
+    --   4. `0xFE200000` GPIO              -> `gpiod.elf` (GPIO 14/15 ALT0 + ACT LED + safe pins)
+    --   5. `0xFE201000` PL011 UART0       -> `uartd.elf`
+    --   6. `0xFE340000` EMMC2 SDHCI 3.0   -> `blkd.elf`
 
     -- Pre-load `fbd.elf` (suspended) and map `0xFE00B000` first
     fb_ep := rootcore.alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
+    sel4.write_u64(st + rootcore.st_sysinfo_ep, fb_ep)
     t_fb := rootcore.load_elf_manifest(st, fbd_elf, fb_ep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
     fb_vs := sel4.read_u64(st + rootcore.st_last_vspace)
     mbox_ok := map_device_range(st, bi, mbox_paddr, 1, fb_vs, mbox_vaddr)
@@ -193,14 +197,26 @@ public boot_drivers: (st: u64, bi: u64, tar_start: u64, tar_end: u64, uart_ep: u
         sel4.write_u64(st + rootcore.st_pm_mapped, 1)
     end if
 
-    -- 1. Route GPIO 14/15 to ALT0 (PL011 UART0) and start `uartd.elf` (`0xFE201000`, GIC IRQ 153)
-    if map_device_range(st, bi, gpio_paddr, 1, sel4.cap_init_vspace, gpio_vaddr) then
-        gpfsel1 := sel4.mmio_read_u32(gpio_vaddr + gpio_gpfsel1_off)
-        sel4.mmio_write_u32(gpio_vaddr + gpio_gpfsel1_off, (gpfsel1 & u32(0xFFFC0FFF)) | u32(0x00024000))
-        pup0 := sel4.mmio_read_u32(gpio_vaddr + gpio_pup_pdn0_off)
-        sel4.mmio_write_u32(gpio_vaddr + gpio_pup_pdn0_off, (pup0 & u32(0x0FFFFFFF)) | u32(0x40000000))
-        sel4.dsb_sy()
+    -- Pre-load `rngd.elf` (suspended) and map `0xFE104000`
+    rng_ep := rootcore.alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
+    sel4.write_u64(st + rootcore.st_rng_ep, rng_ep)
+    t_rng := rootcore.load_elf_manifest(st, rngd_elf, rng_ep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+    rng_vs := sel4.read_u64(st + rootcore.st_last_vspace)
+    rng_ok := map_device_range(st, bi, rng_paddr, 1, rng_vs, rng_vaddr)
+
+    -- Boot `gpiod.elf` (`0xFE200000`) first so it configures GPIO 14/15 -> ALT0 (PL011)
+    gpio_ep := rootcore.alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
+    sel4.write_u64(st + rootcore.st_gpio_ep, gpio_ep)
+    t_gpio := rootcore.load_elf_manifest(st, gpiod_elf, gpio_ep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+    gpio_vs := sel4.read_u64(st + rootcore.st_last_vspace)
+    gpio_ok := map_device_range(st, bi, gpio_paddr, 1, gpio_vs, gpio_vaddr)
+    if gpio_ok then
+        rootcore.check_err("resume_gpiod", sel4.tcb_resume(ipc_buf, t_gpio))
+        stag_g := sel4.msg_info_new(0, 0, 0, 1)
+        sel4.syscall_raw(sel4.sys_call, gpio_ep, stag_g, ipc.op_stat, 0, 0, 0, scratch)
     end if
+
+    -- 1. Start `uartd.elf` (`0xFE201000`, GIC IRQ 153)
     uart_irq := rootcore.alloc_slot(st)
     rootcore.check_err("irq_get_pl011", sel4.irq_control_get(ipc_buf, pl011_irq, sel4.cap_init_cnode, uart_irq, sel4.cspace_depth_root))
     uart_ntfn := rootcore.alloc_object(st, sel4.obj_notification, sel4.obj_notification_bits)
@@ -214,6 +230,16 @@ public boot_drivers: (st: u64, bi: u64, tar_start: u64, tar_end: u64, uart_ep: u
         rootcore.check_err("bind_uart_ntfn", sel4.tcb_bind_notification(ipc_buf, t_uart, uart_ntfn))
         rootcore.check_err("resume_uartd", sel4.tcb_resume(ipc_buf, t_uart))
         ipc.console_write(ipc_buf, uart_ep, "[uartd.elf] isolated BCM2711 PL011 IRQ-153 driver online.\n")
+        if gpio_ok then
+            ipc.console_write(ipc_buf, uart_ep, "[gpiod.elf] isolated BCM2711 GPIO & ACT-LED (0xFE200000) driver online.\n")
+        end if
+    end if
+
+    if rng_ok then
+        rootcore.check_err("resume_rngd", sel4.tcb_resume(ipc_buf, t_rng))
+        stag_r := sel4.msg_info_new(0, 0, 0, 1)
+        sel4.syscall_raw(sel4.sys_call, rng_ep, stag_r, ipc.op_stat, 0, 0, 0, scratch)
+        ipc.console_write(ipc_buf, uart_ep, "[rngd.elf] isolated BCM2711 RNG200 TRNG (0xFE104000) driver online.\n")
     end if
 
     -- 2. BCM2711 EMMC2 SDHCI 3.0 (`0xFE340000`) + 256 KiB RAM fallback + `sring` -> `blkd.elf`
@@ -279,8 +305,8 @@ public boot_drivers: (st: u64, bi: u64, tar_start: u64, tar_end: u64, uart_ep: u
         ipc.console_write(ipc_buf, uart_ep, "[fbd.elf] skipped (mbox/dma unavailable).\n")
     end if
 
-    base_active = 5
-    first_seq_pid = 6
+    base_active = 7
+    first_seq_pid = 8
 end boot_drivers
 
 --- Trigger a clean Raspberry Pi 4B hardware reset.
@@ -312,5 +338,5 @@ public ps_banner: () -> (s: []u8) =
 end ps_banner
 
 public caps_header: () -> (s: []u8) =
-    s = "PID  Binary     State    CSpace & Slab (rpi4)\n  1  uartd.elf  running  BCM2711 PL011 0xFE201000 + IRQ 153\n  2  blkd.elf   running  BCM2711 EMMC2 SDHCI 0xFE340000 + sring\n  3  fbd.elf    running  VideoCore Mailbox 0xFE00B000 (1280x720x32 HDMI)\n  4  vfsd.elf   running  gefs CoW B-tree + sring + blk_ep\n  5  shell.elf  running  uart, vfs(RW/RO), procmgr, blk\n"
+    s = "PID  Binary     State    CSpace & Slab (rpi4)\n  1  uartd.elf  running  BCM2711 PL011 0xFE201000 + IRQ 153\n  2  gpiod.elf  running  BCM2711 GPIO 0xFE200000 (ACT-LED, UART protected)\n  3  rngd.elf   running  BCM2711 RNG200 TRNG 0xFE104000\n  4  blkd.elf   running  BCM2711 EMMC2 SDHCI 0xFE340000 + sring\n  5  fbd.elf    running  VideoCore Mailbox 0xFE00B000 (HDMI + telemetry)\n  6  vfsd.elf   running  gefs CoW B-tree + sring + blk_ep\n  7  shell.elf  running  uart, vfs(RW/RO), procmgr, blk, rng, sysinfo, gpio\n"
 end caps_header

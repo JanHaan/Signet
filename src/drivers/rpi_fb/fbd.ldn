@@ -7,7 +7,10 @@
 --                    after querying `op_stat` for `(fb_paddr, fb_size, pitch)`)
 --
 --  IPC Protocol (`cap_ep = 1`):
---    - `op_stat`:  returns `(status_ok, fb_paddr, fb_size, pitch)`
+--    - `op_stat`:  `arg1 = 0`: returns `(status_ok, fb_paddr, fb_size, pitch)`;
+--                  `arg1 = 1`: returns `(status_ok, mac_bytes_0_3, mac_bytes_4_5, board_rev)`
+--    - `op_read`:  queries VideoCore Mailbox telemetry (Board Rev, MAC, ARM Clock,
+--                  SoC Temp, ARM RAM) and returns formatted text in inline payload.
 --    - `op_write`: `arg1 = 0` draws the Signet HDMI splash screen;
 --                  `arg1 = 1` fills the framebuffer with color `arg2` (`0x00RRGGBB`)
 import signet/lib/sel4
@@ -167,6 +170,165 @@ fb_draw_splash: (pitch: u64) -> none =
     end while
 end fb_draw_splash
 
+append_str: (dst: u64, pos: u64, s: []u8) -> (new_pos: u64) =
+    mut i: usize = 0
+    while i < lenof s do
+        sel4.write_u8(dst + pos + u64(i), s[i])
+        i = i + 1
+    end while
+    new_pos = pos + u64(lenof s)
+end append_str
+
+append_dec: (dst: u64, pos: u64, val: u64) -> (new_pos: u64) =
+    if val == 0 then
+        sel4.write_u8(dst + pos, u8(48))
+        new_pos = pos + 1
+        return
+    end if
+    mut v: u64 = val
+    start := pos
+    mut p := pos
+    while v > 0 do
+        sel4.write_u8(dst + p, u8(48 + (v % 10)))
+        v = v / 10
+        p = p + 1
+    end while
+    mut lo := start
+    mut hi := p - 1
+    while lo < hi do
+        a := sel4.read_u8(dst + lo)
+        b := sel4.read_u8(dst + hi)
+        sel4.write_u8(dst + lo, b)
+        sel4.write_u8(dst + hi, a)
+        lo = lo + 1
+        hi = hi - 1
+    end while
+    new_pos = p
+end append_dec
+
+append_hex_byte: (dst: u64, pos: u64, b: u64) -> (new_pos: u64) =
+    hi := (b >> 4) & 0xF
+    lo := b & 0xF
+    mut hc: u8 = u8(48 + hi)
+    if hi >= 10 then
+        hc = u8(87 + hi)
+    end if
+    mut lc: u8 = u8(48 + lo)
+    if lo >= 10 then
+        lc = u8(87 + lo)
+    end if
+    sel4.write_u8(dst + pos, hc)
+    sel4.write_u8(dst + pos + 1, lc)
+    new_pos = pos + 2
+end append_hex_byte
+
+append_hex_u32: (dst: u64, pos: u64, val: u64) -> (new_pos: u64) =
+    mut p := append_str(dst, pos, "0x")
+    p = append_hex_byte(dst, p, (val >> 24) & 0xFF)
+    p = append_hex_byte(dst, p, (val >> 16) & 0xFF)
+    p = append_hex_byte(dst, p, (val >> 8) & 0xFF)
+    p = append_hex_byte(dst, p, val & 0xFF)
+    new_pos = p
+end append_hex_u32
+
+-- Query Board Revision, Factory MAC, ARM Memory, ARM Clock, and SoC Temp in one Mailbox call.
+mbox_query_telemetry: (dma_paddr: u64) -> (ok: bool, rev: u64, mac_lo: u64, mac_hi: u64, arm_mem: u64, arm_hz: u64, temp_mc: u64) =
+    ok = false
+    rev = 0
+    mac_lo = 0
+    mac_hi = 0
+    arm_mem = 0
+    arm_hz = 0
+    temp_mc = 0
+    if dma_paddr == 0 then
+        return
+    end if
+
+    -- 28 words = 112 bytes
+    sel4.write_u32(dma_vaddr + 0, 112)
+    sel4.write_u32(dma_vaddr + 4, 0)
+
+    -- Tag 1: Get Board Revision (0x00010002) @ +8..+23 (resp @ +20)
+    sel4.write_u32(dma_vaddr + 8, 0x00010002)
+    sel4.write_u32(dma_vaddr + 12, 4)
+    sel4.write_u32(dma_vaddr + 16, 0)
+    sel4.write_u32(dma_vaddr + 20, 0)
+
+    -- Tag 2: Get Board MAC Address (0x00010003) @ +24..+43 (resp @ +36, +40)
+    sel4.write_u32(dma_vaddr + 24, 0x00010003)
+    sel4.write_u32(dma_vaddr + 28, 8)
+    sel4.write_u32(dma_vaddr + 32, 0)
+    sel4.write_u32(dma_vaddr + 36, 0)
+    sel4.write_u32(dma_vaddr + 40, 0)
+
+    -- Tag 3: Get ARM Memory (0x00010005) @ +44..+63 (base @ +56, size @ +60)
+    sel4.write_u32(dma_vaddr + 44, 0x00010005)
+    sel4.write_u32(dma_vaddr + 48, 8)
+    sel4.write_u32(dma_vaddr + 52, 0)
+    sel4.write_u32(dma_vaddr + 56, 0)
+    sel4.write_u32(dma_vaddr + 60, 0)
+
+    -- Tag 4: Get Clock Rate (0x00030002, id=3 ARM) @ +64..+83 (hz @ +80)
+    sel4.write_u32(dma_vaddr + 64, 0x00030002)
+    sel4.write_u32(dma_vaddr + 68, 8)
+    sel4.write_u32(dma_vaddr + 72, 4)
+    sel4.write_u32(dma_vaddr + 76, 3)
+    sel4.write_u32(dma_vaddr + 80, 0)
+
+    -- Tag 5: Get Temperature (0x00030006, id=0 SoC) @ +84..+103 (mC @ +100)
+    sel4.write_u32(dma_vaddr + 84, 0x00030006)
+    sel4.write_u32(dma_vaddr + 88, 8)
+    sel4.write_u32(dma_vaddr + 92, 4)
+    sel4.write_u32(dma_vaddr + 96, 0)
+    sel4.write_u32(dma_vaddr + 100, 0)
+
+    sel4.write_u32(dma_vaddr + 104, 0) -- End tag
+    sel4.write_u32(dma_vaddr + 108, 0)
+
+    if mbox_call(dma_paddr) then
+        rev = sel4.read_u32(dma_vaddr + 20)
+        mac_lo = sel4.read_u32(dma_vaddr + 36)
+        mac_hi = sel4.read_u32(dma_vaddr + 40) & 0xFFFF
+        arm_mem = sel4.read_u32(dma_vaddr + 60)
+        arm_hz = sel4.read_u32(dma_vaddr + 80)
+        temp_mc = sel4.read_u32(dma_vaddr + 100)
+        ok = true
+    end if
+end mbox_query_telemetry
+
+format_sysinfo: (dst: u64, rev: u64, mac_lo: u64, mac_hi: u64, arm_mem: u64, arm_hz: u64, temp_mc: u64, fb_ok: bool) -> (len: u64) =
+    mut p: u64 = 0
+    p = append_str(dst, p, "BCM2711 VideoCore Mailbox Telemetry:\n  Board rev:  ")
+    p = append_hex_u32(dst, p, rev)
+    p = append_str(dst, p, "\n  MAC addr:   ")
+    p = append_hex_byte(dst, p, mac_lo & 0xFF)
+    p = append_str(dst, p, ":")
+    p = append_hex_byte(dst, p, (mac_lo >> 8) & 0xFF)
+    p = append_str(dst, p, ":")
+    p = append_hex_byte(dst, p, (mac_lo >> 16) & 0xFF)
+    p = append_str(dst, p, ":")
+    p = append_hex_byte(dst, p, (mac_lo >> 24) & 0xFF)
+    p = append_str(dst, p, ":")
+    p = append_hex_byte(dst, p, mac_hi & 0xFF)
+    p = append_str(dst, p, ":")
+    p = append_hex_byte(dst, p, (mac_hi >> 8) & 0xFF)
+    p = append_str(dst, p, "\n  ARM clock:  ")
+    p = append_dec(dst, p, arm_hz / 1000000)
+    p = append_str(dst, p, " MHz\n  SoC temp:   ")
+    p = append_dec(dst, p, temp_mc / 1000)
+    p = append_str(dst, p, ".")
+    p = append_dec(dst, p, (temp_mc % 1000) / 100)
+    p = append_str(dst, p, " C\n  ARM RAM:    ")
+    p = append_dec(dst, p, arm_mem / 1048576)
+    p = append_str(dst, p, " MiB (low window)\n  HDMI fb:    ")
+    if fb_ok then
+        p = append_str(dst, p, "1280x720x32 online\n")
+    else
+        p = append_str(dst, p, "headless (no monitor)\n")
+    end if
+    len = p
+end format_sysinfo
+
 link(symbol: "app_main")
 public app_main: (ipc_buf: u64) -> none =
     scratch := ipc_buf + sel4.ipc_scratch_offset
@@ -187,12 +349,38 @@ public app_main: (ipc_buf: u64) -> none =
         mut rep_len: u64 = 2
 
         if op == ipc.op_stat then
-            if ok then
+            if arg1 == 1 then
+                (ok: tok, rev: trev, mac_lo: tml, mac_hi: tmh, arm_mem: _tm, arm_hz: _th, temp_mc: _tt) := mbox_query_telemetry(dma_paddr)
+                _ = _tm
+                _ = _th
+                _ = _tt
+                if tok then
+                    rep_st = ipc.status_ok
+                    rep_mr1 = tml
+                    rep_mr2 = tmh
+                    rep_mr3 = trev
+                    rep_len = 4
+                else
+                    rep_st = ipc.status_io_err
+                end if
+            elsif ok then
                 rep_st = ipc.status_ok
                 rep_mr1 = fb_paddr
                 rep_mr2 = fb_size
                 rep_mr3 = pitch
                 rep_len = 4
+            else
+                rep_st = ipc.status_io_err
+            end if
+        end if
+
+        if op == ipc.op_read then
+            (ok: tok, rev: trev, mac_lo: tml, mac_hi: tmh, arm_mem: tmem, arm_hz: thz, temp_mc: tmc) := mbox_query_telemetry(dma_paddr)
+            if tok then
+                slen := format_sysinfo(ipc_buf + ipc.payload_offset, trev, tml, tmh, tmem, thz, tmc, ok)
+                rep_st = ipc.status_ok
+                rep_mr1 = slen
+                rep_len = ipc.inline_msg_len(slen)
             else
                 rep_st = ipc.status_io_err
             end if

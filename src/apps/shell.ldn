@@ -27,6 +27,10 @@ cap_vfs_ro: u64 = 3
 cap_procmgr: u64 = 4
 cap_blk: u64 = 5
 cap_ninep: u64 = 6
+cap_rng: u64 = 7
+cap_sysinfo: u64 = 8
+cap_gpio: u64 = 9
+cap_net: u64 = 10
 
 -- Per-process buffer offsets inside the 4 KiB IPC page
 off_reply_tmp: u64 = 0xA00
@@ -726,6 +730,10 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
         ipc.console_write(ipc_buf, cap_console, "  blk-read <sec>          read persistent sector via blkd\n")
         ipc.console_write(ipc_buf, cap_console, "  blk-write <sec> <txt>   write persistent sector via blkd\n")
         ipc.console_write(ipc_buf, cap_console, "  sd-mkpart               create 16 MiB 0xDA gefs partition on SD (RPi4)\n")
+        ipc.console_write(ipc_buf, cap_console, "  rand                    read 16 hardware TRNG bytes (rngd)\n")
+        ipc.console_write(ipc_buf, cap_console, "  sysinfo                 BCM2711 Mailbox board/MAC/clock/temp telemetry\n")
+        ipc.console_write(ipc_buf, cap_console, "  led <on|off>            toggle Pi 4B green ACT LED (gpiod)\n")
+        ipc.console_write(ipc_buf, cap_console, "  gpio <read|set> ...     read/set safe BCM2711 GPIO pin (gpiod)\n")
         ipc.console_write(ipc_buf, cap_console, "  host-ls                 list live host directory via 9pd (/host)\n")
         ipc.console_write(ipc_buf, cap_console, "  host-cat <file>         read live host file via 9pd (/host)\n")
         ipc.console_write(ipc_buf, cap_console, "  reboot                  clean hardware reboot (RPi4 PM / PSCI / x86 CF9)\n")
@@ -865,6 +873,128 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
         ipc.console_write(ipc_buf, cap_console, "Rebooting...\n")
         tag := sel4.msg_info_new(0, 0, 0, 2)
         sel4.syscall_raw(sel4.sys_call, cap_procmgr, tag, ipc.op_reboot, 0, 0, 0, scratch)
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "rand") then
+        tag := sel4.msg_info_new(0, 0, 0, 2)
+        sel4.syscall_raw(sel4.sys_call, cap_rng, tag, ipc.op_read, 16, 0, 0, scratch)
+        if sel4.msg_info_label(sel4.read_u64(scratch + 8)) == 0 and sel4.read_u64(scratch + 16) == ipc.status_ok then
+            n := sel4.read_u64(scratch + 24)
+            tmp := ipc_buf + off_reply_tmp
+            mut i: u64 = 0
+            while i < n and i < 64 do
+                b := u64(sel4.read_u8(ipc_buf + ipc.payload_offset + i))
+                hi := (b >> 4) & 0xF
+                lo := b & 0xF
+                mut hc: u8 = u8(48 + hi)
+                if hi >= 10 then
+                    hc = u8(87 + hi)
+                end if
+                mut lc: u8 = u8(48 + lo)
+                if lo >= 10 then
+                    lc = u8(87 + lo)
+                end if
+                sel4.write_u8(tmp + (i * 2), hc)
+                sel4.write_u8(tmp + (i * 2) + 1, lc)
+                i = i + 1
+            end while
+            sel4.write_u8(tmp + (n * 2), u8(10))
+            mut j: u64 = 0
+            while j < (n * 2) + 1 do
+                sel4.write_u8(ipc_buf + ipc.payload_offset + j, sel4.read_u8(tmp + j))
+                j = j + 1
+            end while
+            print_ipc_payload(ipc_buf, (n * 2) + 1)
+        else
+            ipc.console_write(ipc_buf, cap_console, "rngd not available on this board\n")
+        end if
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "sysinfo") then
+        tag := sel4.msg_info_new(0, 0, 0, 2)
+        sel4.syscall_raw(sel4.sys_call, cap_sysinfo, tag, ipc.op_read, 0, 0, 0, scratch)
+        if sel4.msg_info_label(sel4.read_u64(scratch + 8)) == 0 and sel4.read_u64(scratch + 16) == ipc.status_ok then
+            print_ipc_payload(ipc_buf, sel4.read_u64(scratch + 24))
+        else
+            ipc.console_write(ipc_buf, cap_console, "sysinfo not available on this board\n")
+        end if
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "led ") then
+        mut val: u64 = 0
+        if ipc.buf_starts_with(line_buf + 4, line_len - 4, "on") then
+            val = 1
+        end if
+        tag := sel4.msg_info_new(0, 0, 0, 3)
+        sel4.syscall_raw(sel4.sys_call, cap_gpio, tag, ipc.op_write, 42, val, 0, scratch)
+        if sel4.msg_info_label(sel4.read_u64(scratch + 8)) == 0 and sel4.read_u64(scratch + 16) == ipc.status_ok then
+            if val == 1 then
+                ipc.console_write(ipc_buf, cap_console, "ACT LED (GPIO 42): on\n")
+            else
+                ipc.console_write(ipc_buf, cap_console, "ACT LED (GPIO 42): off\n")
+            end if
+        else
+            ipc.console_write(ipc_buf, cap_console, "gpiod not available on this board\n")
+        end if
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "gpio read ") then
+        mut pin: u64 = 0
+        mut gi: u64 = 10
+        while gi < line_len do
+            c := sel4.read_u8(line_buf + gi)
+            if c >= ascii_zero and c <= ascii_nine then
+                pin = (pin * 10) + u64(c - ascii_zero)
+            end if
+            gi = gi + 1
+        end while
+        tag := sel4.msg_info_new(0, 0, 0, 2)
+        sel4.syscall_raw(sel4.sys_call, cap_gpio, tag, ipc.op_read, pin, 0, 0, scratch)
+        if sel4.msg_info_label(sel4.read_u64(scratch + 8)) == 0 and sel4.read_u64(scratch + 16) == ipc.status_ok then
+            lvl := sel4.read_u64(scratch + 24)
+            if lvl <> 0 then
+                ipc.console_write(ipc_buf, cap_console, "gpio level: 1\n")
+            else
+                ipc.console_write(ipc_buf, cap_console, "gpio level: 0\n")
+            end if
+        else
+            ipc.console_write(ipc_buf, cap_console, "gpio read error\n")
+        end if
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "gpio set ") then
+        mut pin: u64 = 0
+        mut gi: u64 = 9
+        while gi < line_len and sel4.read_u8(line_buf + gi) <> ascii_space do
+            c := sel4.read_u8(line_buf + gi)
+            if c >= ascii_zero and c <= ascii_nine then
+                pin = (pin * 10) + u64(c - ascii_zero)
+            end if
+            gi = gi + 1
+        end while
+        mut val: u64 = 0
+        if gi + 1 < line_len and sel4.read_u8(line_buf + gi + 1) == u8(49) then
+            val = 1
+        end if
+        tag := sel4.msg_info_new(0, 0, 0, 3)
+        sel4.syscall_raw(sel4.sys_call, cap_gpio, tag, ipc.op_write, pin, val, 0, scratch)
+        if sel4.msg_info_label(sel4.read_u64(scratch + 8)) == 0 then
+            gst := sel4.read_u64(scratch + 16)
+            if gst == ipc.status_ok then
+                ipc.console_write(ipc_buf, cap_console, "gpio set ok\n")
+            elsif gst == ipc.status_perm_denied then
+                ipc.console_write(ipc_buf, cap_console, "ERR_PERM_DENIED (protected pin)\n")
+            else
+                ipc.console_write(ipc_buf, cap_console, "gpio set error\n")
+            end if
+        else
+            ipc.console_write(ipc_buf, cap_console, "gpiod not available on this board\n")
+        end if
         return
     end if
 

@@ -148,11 +148,15 @@ elseif(SIGNET_BOARD STREQUAL "rpi4")
     add_signet_app(uartd  "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/pl011")
     add_signet_app(blkd   "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/sdhci_bcm2711")
     add_signet_app(fbd    "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/rpi_fb")
-    set(BOARD_INITRD_FILES uartd.elf blkd.elf fbd.elf)
+    add_signet_app(rngd   "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/rng200_bcm2711")
+    add_signet_app(gpiod  "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/gpio_bcm2711")
+    set(BOARD_INITRD_FILES uartd.elf blkd.elf fbd.elf rngd.elf gpiod.elf)
     set(BOARD_INITRD_DEPS
         "${CMAKE_CURRENT_BINARY_DIR}/uartd.elf"
         "${CMAKE_CURRENT_BINARY_DIR}/blkd.elf"
         "${CMAKE_CURRENT_BINARY_DIR}/fbd.elf"
+        "${CMAKE_CURRENT_BINARY_DIR}/rngd.elf"
+        "${CMAKE_CURRENT_BINARY_DIR}/gpiod.elf"
     )
 elseif(SIGNET_BOARD STREQUAL "pc99")
     add_signet_app(uartd  "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/uart16550")

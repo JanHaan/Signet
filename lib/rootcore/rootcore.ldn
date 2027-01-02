@@ -48,6 +48,10 @@ public st_irq_ntfn: u64 = 128
 public st_blk_badge: u64 = 136
 public st_ioport_cap: u64 = 144
 public st_pm_mapped: u64 = 152
+public st_rng_ep: u64 = 160
+public st_sysinfo_ep: u64 = 168
+public st_gpio_ep: u64 = 176
+public st_net_ep: u64 = 184
 
 pool_off_cslots: u64 = 0x000
 pool_off_pid_cslots: u64 = 0x400
@@ -366,6 +370,30 @@ public load_elf_manifest: (st: u64, elf_base: u64, service_ep: u64, irq_cap: u64
                             iop := sel4.read_u64(st + st_ioport_cap)
                             if iop <> 0 then
                                 check_err("mint_ioport", sel4.cnode_copy(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, iop, sel4.cspace_depth_root, sel4.rights_all))
+                            end if
+                        end if
+                        if cap_id == ipc.cap_id_rng then
+                            ep := sel4.read_u64(st + st_rng_ep)
+                            if ep <> 0 then
+                                check_err("mint_rng", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                            end if
+                        end if
+                        if cap_id == ipc.cap_id_sysinfo then
+                            ep := sel4.read_u64(st + st_sysinfo_ep)
+                            if ep <> 0 then
+                                check_err("mint_sysinfo", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                            end if
+                        end if
+                        if cap_id == ipc.cap_id_gpio then
+                            ep := sel4.read_u64(st + st_gpio_ep)
+                            if ep <> 0 then
+                                check_err("mint_gpio", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                            end if
+                        end if
+                        if cap_id == ipc.cap_id_net then
+                            ep := sel4.read_u64(st + st_net_ep)
+                            if ep <> 0 then
+                                check_err("mint_net", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ep, sel4.cspace_depth_root, sel4.rights_call, 0))
                             end if
                         end if
                     end if

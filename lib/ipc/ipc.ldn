@@ -169,6 +169,18 @@ public cap_id_self_cnode: u64 = 8
 --- `.signet.caps` capability ID for the host-shared `virtio-9p` driver (`9pd`, `/host`).
 public cap_id_ninep: u64 = 9
 
+--- `.signet.caps` capability ID for the hardware TRNG driver (`rngd`).
+public cap_id_rng: u64 = 12
+
+--- `.signet.caps` capability ID for the board telemetry / Mailbox service (`fbd`).
+public cap_id_sysinfo: u64 = 13
+
+--- `.signet.caps` capability ID for the isolated GPIO / LED service (`gpiod`).
+public cap_id_gpio: u64 = 14
+
+--- `.signet.caps` capability ID for the isolated Ethernet / network driver (`netd`).
+public cap_id_net: u64 = 15
+
 --- `.signet.caps` capability ID for a driver's IRQ notification (`rights_read`).
 public cap_id_irq_ntfn: u64 = 10
 
