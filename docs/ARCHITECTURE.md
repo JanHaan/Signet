@@ -35,11 +35,12 @@ flowchart TB
         COMP["compositor.elf (Phase 4 Tiling WM)"]
     end
 
-    subgraph L1["Driver Plane (Isolated Hardware Drivers: aarch64 MMIO / x86_64 PCI+IOPort)"]
-        UARTD["uartd.elf (PL011 IRQ 33 / COM1 16550 IOAPIC IRQ 4)"]
-        BLKD["blkd.elf (VirtIO-MMIO / VirtIO-PCI Block + DMA + IRQ)"]
+    subgraph L1["Driver Plane (Isolated Hardware Drivers: QEMU MMIO/PCI + RPi 4B BCM2711)"]
+        UARTD["uartd.elf (PL011 IRQ 33/153 / COM1 IOAPIC IRQ 4)"]
+        BLKD["blkd.elf (VirtIO-MMIO / VirtIO-PCI / BCM2711 EMMC2 SDHCI)"]
         NINEPD["ninepd.elf (VirtIO-MMIO / VirtIO-PCI 9P2000.L /host)"]
-        GPUD["gpud.elf (Phase 4 virtio-gpu + virtio-input)"]
+        NETD["netd.elf (BCM2711 GENET v5 GbE + IRQ 189: ARP/ICMP/DHCP/UDP/TFTP/HTTP)"]
+        RPI_HW["gpiod.elf + rngd.elf + i2cd.elf + fbd.elf (BCM2711 GPIO/TRNG/I2C/Mailbox)"]
     end
 
     subgraph L0["Trusted Core"]
@@ -56,11 +57,13 @@ flowchart TB
     REFINE -->|"RO /src, RW /out"| VFSD
 
     VFSD -->|"12 KiB sring VMO + kick"| BLKD
-    COMP -->|"Shared Framebuffer VMOs"| GPUD
+    NETD -->|"RO VFS + procmgr + sysinfo + rng"| VFSD
 
     ROOT -.->|"MMIO/IOPort + IRQ"| UARTD
     ROOT -.->|"MMIO/PCI + DMA + IRQ"| BLKD
     ROOT -.->|"MMIO/PCI + DMA + IRQ"| NINEPD
+    ROOT -.->|"GENET MMIO + 64K DMA + IRQ 189"| NETD
+    ROOT -.->|"Ascending BCM2711 MMIO"| RPI_HW
     ROOT -.->|"VSpace + .signet.caps CSpace"| L2
     ROOT -.->|"VSpace + .signet.caps CSpace"| L3
 
@@ -113,44 +116,61 @@ Every persistent filesystem state in `vfsd.elf` lives in a **CoW B-tree** backed
 
 ---
 
-## 5. Multi-Arch Repository Layout (Zero `.S` Files)
+## 5. Multi-Arch & Multi-Board Repository Layout (Zero `.S` Files)
 
-Adding a new target (e.g. `riscv64`) only requires a new `arch/<arch>/` directory (`sel4`, `crt0`, `board`); all drivers are organized by hardware device and all services/apps/rootcore are 100% arch-independent.
+Adding a new target (e.g. `riscv64`) or board (e.g. `rpi5`) only requires an `arch/<arch>/board/<board>/board.ldn`; all drivers are organized by hardware device and all services/apps/rootcore are 100% arch- and board-independent.
 
 ```text
 Signet/
 ├── arch/
 │   ├── aarch64/
-│   │   ├── sel4/sel4.ldn    # Pure-Landin aarch64 seL4 ABI & unified paging wrappers
-│   │   ├── crt0/crt0.ldn    # Pure-Landin naked `_start` trampoline
-│   │   └── board/board.ldn  # qemu-arm-virt: `_sel4_start`, PL011 + VirtIO-MMIO + DMA
+│   │   ├── sel4/sel4.ldn             # Pure-Landin aarch64 seL4 ABI, SMC/PSCI & paging
+│   │   ├── crt0/crt0.ldn             # Pure-Landin naked `_start` trampoline
+│   │   └── board/
+│   │       ├── qemu-arm-virt/        # PL011 + VirtIO-MMIO + DMA + PSCI reboot
+│   │       └── rpi4/                 # BCM2711 ascending MMIO, 7 isolated drivers + PM WDOG reboot
 │   └── x86_64/
-│       ├── sel4/sel4.ldn    # Pure-Landin x86_64 seL4 ABI, naked syscall, IOAPIC, IOPort
-│       ├── crt0/crt0.ldn    # Pure-Landin naked `_start` trampoline
-│       └── board/board.ldn  # pc99: `_sel4_start`, COM1 IOAPIC IRQ 4 + PCI scan + 16K DMA
+│       ├── sel4/sel4.ldn             # Pure-Landin x86_64 seL4 ABI, naked syscall, IOAPIC, IOPort
+│       ├── crt0/crt0.ldn             # Pure-Landin naked `_start` trampoline
+│       └── board/pc99/               # COM1 IOAPIC IRQ 4 + PCI scan + 16K DMA + 8042/CF9 reboot
 ├── lib/
-│   ├── rootcore/rootcore.ldn # Shared W^X ELF64 loader, 256 KiB slabs, boot_vfsd, procmgr
-│   ├── ipc/ipc.ldn          # Capability protocol opcodes, .signet.caps ABI & console helpers
-│   ├── tar/tar.ldn          # Pure-Landin USTAR tar initrd parser
-│   └── sring/sring.ldn      # Lock-free shared-memory ring buffer primitives
+│   ├── rootcore/rootcore.ldn         # Shared W^X ELF64 loader, 256 KiB slabs, boot_vfsd, procmgr
+│   ├── ipc/ipc.ldn                   # Capability protocol opcodes, .signet.caps ABI & console helpers
+│   ├── tar/tar.ldn                   # Pure-Landin USTAR tar initrd parser
+│   └── sring/sring.ldn               # Lock-free shared-memory ring buffer primitives
 ├── src/
-│   ├── root/main.ldn        # Single 59-line arch-independent root task for all targets
+│   ├── root/main.ldn                 # Single arch-independent root task for all targets
 │   ├── drivers/
-│   │   ├── pl011/           # ARM PL011 UART (IRQ 33) -> uartd.elf
-│   │   ├── uart16550/       # PC COM1 16550 UART (IOAPIC IRQ 4) -> uartd.elf
-│   │   ├── virtio_mmio_blk/ # VirtIO-MMIO v2 block + sring + IRQ -> blkd.elf
-│   │   ├── virtio_pci_blk/  # VirtIO-PCI block + sring + IOAPIC IRQ -> blkd.elf
-│   │   ├── virtio_mmio_9p/  # VirtIO-MMIO v2 9P2000.L (/host) -> ninepd.elf
-│   │   └── virtio_pci_9p/   # VirtIO-PCI 9P2000.L (/host) -> ninepd.elf
+│   │   ├── pl011/                    # ARM PL011 UART (IRQ 33 on virt / IRQ 153 on BCM2711)
+│   │   ├── uart16550/                # PC COM1 16550 UART (IOAPIC IRQ 4)
+│   │   ├── virtio_mmio_blk/          # VirtIO-MMIO v2 block + sring + IRQ
+│   │   ├── virtio_pci_blk/           # VirtIO-PCI block + sring + IOAPIC IRQ
+│   │   ├── virtio_mmio_9p/           # VirtIO-MMIO v2 9P2000.L (/host)
+│   │   ├── virtio_pci_9p/            # VirtIO-PCI 9P2000.L (/host)
+│   │   ├── sdhci_bcm2711/            # BCM2711 EMMC2 SDHCI 3.0 (0xDA partition + RAM fallback)
+│   │   ├── genet_bcm2711/            # BCM2711 GENET v5 GbE (IRQ 189: ARP/ICMP/DHCP/UDP/TFTP/HTTP)
+│   │   ├── rng200_bcm2711/           # BCM2711 RNG200 hardware TRNG
+│   │   ├── gpio_bcm2711/             # BCM2711 GPIO & ACT-LED (UART pins 14/15 protected)
+│   │   ├── i2c_bcm2711/              # BCM2711 BSC1 I2C1 bus (100 kHz)
+│   │   └── rpi_fb/                   # BCM2711 VideoCore Mailbox (1280x720x32 HDMI + telemetry)
 │   ├── services/
-│   │   └── vfsd/            # Arch-independent gefs CoW B-tree + Kxattr + Ksnap + GC
+│   │   └── vfsd/                     # Arch-independent gefs CoW B-tree + Kxattr + Ksnap + GC
 │   └── apps/
-│       ├── shell.ldn        # Arch-independent interactive shell (bg jobs, caps, gefs, host)
-│       ├── edit.ldn         # Arch-independent terminal editor
-│       └── hello.ldn        # Arch-independent minimal test app
+│       ├── shell.ldn                 # Interactive shell (bg jobs, caps, gefs, net, gpio, i2c, reboot)
+│       ├── edit.ldn                  # Arch-independent terminal editor
+│       └── hello.ldn                 # Arch-independent minimal test app
+├── tools/
+│   ├── rpi4_rig.py                   # Remote/local NetBoot + Pi Pico flock-safe rig runner
+│   └── pico_probe/                   # RP2040 dual-CDC UART + open-drain J2 RUN reset firmware
+├── tests/
+│   ├── qemu_smoke.py                 # Automated 5-boot QEMU test suite (aarch64, x86_64, cross-arch)
+│   └── rpi4_smoke.py                 # Automated 2-boot real Raspberry Pi 4B hardware smoke suite
 ├── docs/
-│   ├── ARCHITECTURE.md      # System design, Mermaid diagrams & storage model
-│   └── SYSCALLS.md          # 8-op IPC, sring, and .signet.caps spec
-├── LANDIN_FEEDBACK.md       # Compiler/toolchain ergonomics notes for Landin/refine
-└── third_party/             # seL4, seL4_tools, util_libs
+│   ├── ARCHITECTURE.md               # System design, Mermaid diagrams & storage model
+│   ├── SYSCALLS.md                   # 8-op IPC, sring, and .signet.caps spec
+│   ├── RPI4_BOOT.md                  # Raspberry Pi 4B SD card & serial bring-up guide
+│   ├── RPI4_NETBOOT.md               # Raspberry Pi 4B TFTP NetBoot + Pi Pico rig guide
+│   └── BCM2711_OPEN_VPU.md           # Research roadmap for open VideoCore VI start4.elf
+├── LANDIN_FEEDBACK.md                # Compiler/toolchain ergonomics notes for Landin/refine
+└── third_party/                      # seL4, seL4_tools, util_libs
 ```
