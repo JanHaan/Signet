@@ -204,13 +204,29 @@ genet_tx_frame: (st: u64, len: u64) -> (ok: bool) =
     ok = true
 end genet_tx_frame
 
-tx_buf_for_next: (st: u64) -> (buf: u64) =
-    slot := sel4.read_u64(st + st_tx_pidx) % num_descs
-    buf = dma_vaddr + dma_tx_off + (slot * desc_buf_size)
-end tx_buf_for_next
+-- Acquire the next TX DMA buffer only after TDMA_CONS_INDEX proves the slot is
+-- no longer in flight. Returns 0 if the TX ring remains full after bounded spinning.
+tx_acquire_buf: (st: u64) -> (buf: u64) =
+    pidx := sel4.read_u64(st + st_tx_pidx)
+    mut spins: u64 = 0
+    while spins < 20000 do
+        cidx := u64(sel4.mmio_read_u32(genet_vaddr + tdma_ring16_base + 0x08) & u32(0xFFFF))
+        in_flight := (pidx -% cidx) & 0xFFFF
+        if in_flight < num_descs then
+            slot := pidx % num_descs
+            buf = dma_vaddr + dma_tx_off + (slot * desc_buf_size)
+            return
+        end if
+        spins = spins + 1
+    end while
+    buf = 0
+end tx_acquire_buf
 
 send_arp_request: (st: u64, target_ip: u64) -> none =
-    tx := tx_buf_for_next(st)
+    tx := tx_acquire_buf(st)
+    if tx == 0 then
+        return
+    end if
     mac_lo := sel4.read_u64(st + st_mac_lo)
     mac_hi := sel4.read_u64(st + st_mac_hi)
     my_ip := sel4.read_u64(st + st_ip_be)
@@ -242,7 +258,10 @@ send_arp_request: (st: u64, target_ip: u64) -> none =
 end send_arp_request
 
 send_icmp_echo: (st: u64, dst_ip: u64, dst_mac_lo: u64, dst_mac_hi: u64, seq: u64) -> none =
-    tx := tx_buf_for_next(st)
+    tx := tx_acquire_buf(st)
+    if tx == 0 then
+        return
+    end if
     mac_lo := sel4.read_u64(st + st_mac_lo)
     mac_hi := sel4.read_u64(st + st_mac_hi)
     my_ip := sel4.read_u64(st + st_ip_be)
@@ -290,7 +309,10 @@ send_udp_frame: (st: u64, dst_mac_lo: u64, dst_mac_hi: u64, src_ip: u64, dst_ip:
     if pay_len > 1400 then
         return
     end if
-    tx := tx_buf_for_next(st)
+    tx := tx_acquire_buf(st)
+    if tx == 0 then
+        return
+    end if
     mac_lo := sel4.read_u64(st + st_mac_lo)
     mac_hi := sel4.read_u64(st + st_mac_hi)
 
@@ -419,7 +441,10 @@ send_tcp_frame: (st: u64, dst_mac_lo: u64, dst_mac_hi: u64, dst_ip: u64, src_por
     if pay_len > 1400 then
         return
     end if
-    tx := tx_buf_for_next(st)
+    tx := tx_acquire_buf(st)
+    if tx == 0 then
+        return
+    end if
     mac_lo := sel4.read_u64(st + st_mac_lo)
     mac_hi := sel4.read_u64(st + st_mac_hi)
     my_ip := sel4.read_u64(st + st_ip_be)
@@ -470,7 +495,14 @@ send_tcp_frame: (st: u64, dst_mac_lo: u64, dst_mac_hi: u64, dst_ip: u64, src_por
 end send_tcp_frame
 
 http_copy_ipc_reply: (dst: u64, pos: u64, ipc_buf: u64, n: u64) -> (new_pos: u64) =
+    if pos >= 1380 then
+        new_pos = pos
+        return
+    end if
     mut lim := n
+    if lim > ipc.max_inline_bytes then
+        lim = ipc.max_inline_bytes
+    end if
     if pos + lim > 1380 then
         lim = 1380 - pos
     end if
@@ -626,7 +658,10 @@ handle_rx_frame: (ipc_buf: u64, st: u64, rx: u64, flen: u64, allow_http: bool) -
             sel4.write_u64(st + st_arp_ip, spa)
             sel4.write_u64(st + st_arp_mac_lo, sha_lo)
             sel4.write_u64(st + st_arp_mac_hi, sha_hi)
-            tx := tx_buf_for_next(st)
+            tx := tx_acquire_buf(st)
+            if tx == 0 then
+                return
+            end if
             mut i: u64 = 0
             while i < 6 do
                 sel4.write_u8(tx + i, sel4.read_u8(rx + 22 + i))
@@ -683,8 +718,8 @@ handle_rx_frame: (ipc_buf: u64, st: u64, rx: u64, flen: u64, allow_http: bool) -
             src_mac_lo := u64(sel4.read_u8(rx + 6)) | (u64(sel4.read_u8(rx + 7)) << 8) | (u64(sel4.read_u8(rx + 8)) << 16) | (u64(sel4.read_u8(rx + 9)) << 24)
             src_mac_hi := u64(sel4.read_u8(rx + 10)) | (u64(sel4.read_u8(rx + 11)) << 8)
 
-            -- 1. UDP Echo server on port 7
-            if dst_port == 7 and dst_ip == my_ip then
+            -- 1. UDP Echo server on port 7 (guard against port-7 loops & broadcast/multicast)
+            if dst_port == 7 and dst_ip == my_ip and src_port >= 1024 and src_ip <> 0 and src_ip <> 0xFFFFFFFF and src_ip <> my_ip and (src_ip >> 24) < 224 then
                 send_udp_frame(st, src_mac_lo, src_mac_hi, my_ip, src_ip, 7, src_port, upay, upay_len)
                 sel4.write_u64(st + st_udp_echoes, sel4.read_u64(st + st_udp_echoes) + 1)
                 return
@@ -840,11 +875,14 @@ handle_rx_frame: (ipc_buf: u64, st: u64, rx: u64, flen: u64, allow_http: bool) -
         if ic_type == u8(8) then
             -- ICMP Echo Request: reply with Echo Reply!
             total_ip_len := read_be16(ip + 2)
-            if total_ip_len < ihl + 8 or (14 + total_ip_len) > 1514 then
+            if total_ip_len < ihl + 8 or (14 + total_ip_len) > 1514 or (14 + total_ip_len) > flen then
                 return
             end if
             ic_len := total_ip_len - ihl
-            tx := tx_buf_for_next(st)
+            tx := tx_acquire_buf(st)
+            if tx == 0 then
+                return
+            end if
             mut i: u64 = 0
             while i < 6 do
                 sel4.write_u8(tx + i, sel4.read_u8(rx + 6 + i))

@@ -338,6 +338,7 @@ public app_main: (ipc_buf: u64) -> none =
 
     sel4.syscall_raw(sel4.sys_recv, cap_ep, 0, 0, 0, 0, 0, scratch)
     while true do
+        badge := sel4.read_u64(scratch + 0)
         op := sel4.read_u64(scratch + 16)
         arg1 := sel4.read_u64(scratch + 24)
         arg2 := sel4.read_u64(scratch + 32)
@@ -387,7 +388,9 @@ public app_main: (ipc_buf: u64) -> none =
         end if
 
         if op == ipc.op_write then
-            if ok then
+            if badge <> 0 and (badge & ipc.cap_right_wo) == 0 then
+                rep_st = ipc.status_perm_denied
+            elsif ok then
                 if arg1 == 0 then
                     fb_draw_splash(pitch)
                 else

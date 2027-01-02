@@ -101,6 +101,9 @@ public inv_arm_page_map: u64 = 40
 --- Unmap a frame capability from its current VSpace mapping.
 public inv_arm_page_unmap: u64 = 41
 
+--- Clean and invalidate D-cache to PoC for a mapped frame (`ARMPageCleanInvalidate_Data`).
+public inv_arm_page_clean_invalidate_data: u64 = 44
+
 --- Clean D-cache to PoU and invalidate I-cache for an executable frame (`ARMPageUnify_Instruction`).
 public inv_arm_page_unify_instruction: u64 = 45
 
@@ -540,6 +543,13 @@ public arm_page_unmap: (ipc_buf: u64, frame: u64) -> (err: u64) =
     tag := msg_info_new(inv_arm_page_unmap, 0, 0, 0)
     err = invoke(ipc_buf, frame, tag, 0, 0, 0, 0)
 end arm_page_unmap
+
+--- Clean and invalidate D-cache to PoC over `[start_offset .. end_offset)` of
+--- mapped `frame` (required on ARMv8 before remapping a RAM frame as uncached DMA).
+public arm_page_clean_invalidate_data: (ipc_buf: u64, frame: u64, start_offset: u64, end_offset: u64) -> (err: u64) =
+    tag := msg_info_new(inv_arm_page_clean_invalidate_data, 0, 0, 2)
+    err = invoke(ipc_buf, frame, tag, start_offset, end_offset, 0, 0)
+end arm_page_clean_invalidate_data
 
 --- Synchronize data and instruction caches over `[start_offset .. end_offset)` of
 --- mapped `frame` (required on ARMv8 before executing newly written code pages).

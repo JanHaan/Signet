@@ -345,7 +345,7 @@ public load_elf_manifest: (st: u64, elf_base: u64, service_ep: u64, irq_cap: u64
                             check_err("mint_done", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, done_ep, sel4.cspace_depth_root, sel4.rights_write, done_badge))
                         end if
                         if cap_id == ipc.cap_id_procmgr and procmgr_ep <> 0 then
-                            check_err("mint_procmgr", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, procmgr_ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                            check_err("mint_procmgr", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, procmgr_ep, sel4.cspace_depth_root, sel4.rights_call, req_rights))
                         end if
                         if cap_id == ipc.cap_id_blk and blk_ep <> 0 then
                             blk_badge := sel4.read_u64(st + st_blk_badge)
@@ -375,34 +375,38 @@ public load_elf_manifest: (st: u64, elf_base: u64, service_ep: u64, irq_cap: u64
                                 check_err("mint_ioport", sel4.cnode_copy(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, iop, sel4.cspace_depth_root, sel4.rights_all))
                             end if
                         end if
-                        if cap_id == ipc.cap_id_rng then
-                            ep := sel4.read_u64(st + st_rng_ep)
-                            if ep <> 0 then
-                                check_err("mint_rng", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                        -- Host hardware device capabilities are only minted to boot-time
+                        -- system services (`st_active_pid == 0`), never dynamic child spawns.
+                        if sel4.read_u64(st + st_active_pid) == 0 then
+                            if cap_id == ipc.cap_id_rng then
+                                ep := sel4.read_u64(st + st_rng_ep)
+                                if ep <> 0 then
+                                    check_err("mint_rng", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                                end if
                             end if
-                        end if
-                        if cap_id == ipc.cap_id_sysinfo then
-                            ep := sel4.read_u64(st + st_sysinfo_ep)
-                            if ep <> 0 then
-                                check_err("mint_sysinfo", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                            if cap_id == ipc.cap_id_sysinfo then
+                                ep := sel4.read_u64(st + st_sysinfo_ep)
+                                if ep <> 0 then
+                                    check_err("mint_sysinfo", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ep, sel4.cspace_depth_root, sel4.rights_call, req_rights))
+                                end if
                             end if
-                        end if
-                        if cap_id == ipc.cap_id_gpio then
-                            ep := sel4.read_u64(st + st_gpio_ep)
-                            if ep <> 0 then
-                                check_err("mint_gpio", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                            if cap_id == ipc.cap_id_gpio then
+                                ep := sel4.read_u64(st + st_gpio_ep)
+                                if ep <> 0 then
+                                    check_err("mint_gpio", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                                end if
                             end if
-                        end if
-                        if cap_id == ipc.cap_id_net then
-                            ep := sel4.read_u64(st + st_net_ep)
-                            if ep <> 0 then
-                                check_err("mint_net", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                            if cap_id == ipc.cap_id_net then
+                                ep := sel4.read_u64(st + st_net_ep)
+                                if ep <> 0 then
+                                    check_err("mint_net", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                                end if
                             end if
-                        end if
-                        if cap_id == ipc.cap_id_i2c then
-                            ep := sel4.read_u64(st + st_i2c_ep)
-                            if ep <> 0 then
-                                check_err("mint_i2c", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                            if cap_id == ipc.cap_id_i2c then
+                                ep := sel4.read_u64(st + st_i2c_ep)
+                                if ep <> 0 then
+                                    check_err("mint_i2c", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                                end if
                             end if
                         end if
                     end if
@@ -604,8 +608,9 @@ public procmgr_run: (st: u64, procmgr_ep: u64, uart_ep: u64, vfs_ep: u64, hello_
             op := sel4.read_u64(scratch + 16)
             arg1 := sel4.read_u64(scratch + 24)
             arg2 := sel4.read_u64(scratch + 32)
+            is_ro := badge <> 0 and (badge & ipc.cap_right_wo) == 0
 
-            if op == ipc.op_wait and arg1 > 0 and arg1 <= max_dyn_procs and sel4.read_u64(proc_entry(arg1) + pe_state) == proc_state_running and sel4.read_u64(proc_entry(arg1) + pe_waiter_slot) == 0 then
+            if not is_ro and op == ipc.op_wait and arg1 > 0 and arg1 <= max_dyn_procs and sel4.read_u64(proc_entry(arg1) + pe_state) == proc_state_running and sel4.read_u64(proc_entry(arg1) + pe_waiter_slot) == 0 then
                 wslot := alloc_slot(st)
                 check_err("save_waiter", sel4.cnode_save_caller(ipc_buf, sel4.cap_init_cnode, wslot, sel4.cspace_depth_root))
                 sel4.write_u64(proc_entry(arg1) + pe_waiter_slot, wslot)
@@ -617,60 +622,68 @@ public procmgr_run: (st: u64, procmgr_ep: u64, uart_ep: u64, vfs_ep: u64, hello_
                 mut rep_len: u64 = 2
 
                 if op == ipc.op_spawn then
-                    mut free_pid: u64 = 0
-                    mut s: u64 = 1
-                    while s <= max_dyn_procs do
-                        if sel4.read_u64(proc_entry(s) + pe_state) == proc_state_free then
-                            free_pid = s
-                            s = max_dyn_procs + 1
+                    if is_ro then
+                        rep_st = ipc.status_perm_denied
+                    else
+                        mut free_pid: u64 = 0
+                        mut s: u64 = 1
+                        while s <= max_dyn_procs do
+                            if sel4.read_u64(proc_entry(s) + pe_state) == proc_state_free then
+                                free_pid = s
+                                s = max_dyn_procs + 1
+                            end if
+                            s = s + 1
+                        end while
+                        mut elf_ptr: u64 = 0
+                        if arg1 == ipc.app_id_hello then
+                            elf_ptr = hello_elf
                         end if
-                        s = s + 1
-                    end while
-                    mut elf_ptr: u64 = 0
-                    if arg1 == ipc.app_id_hello then
-                        elf_ptr = hello_elf
-                    end if
-                    if arg1 == ipc.app_id_edit then
-                        elf_ptr = edit_elf
-                    end if
-                    if free_pid <> 0 and elf_ptr <> 0 then
-                        pe := proc_entry(free_pid)
-                        slab := sel4.read_u64(pe + pe_slab_ut)
-                        sel4.write_u64(pe + pe_cslot_cnt, 0)
-                        sel4.write_u64(st + st_active_ut, slab)
-                        sel4.write_u64(st + st_active_pid, free_pid)
-                        tcb := load_elf_manifest(st, elf_ptr, 0, 0, uart_ep, vfs_ep, 0, 0, 0, procmgr_ep, badge_exit_flag | free_pid, badge_fault_flag | free_pid, arg2, true)
-                        sel4.write_u64(st + st_active_ut, ram_ut)
-                        sel4.write_u64(st + st_active_pid, 0)
-                        if tcb <> 0 then
-                            sel4.write_u64(pe + pe_state, proc_state_running)
-                            sel4.write_u64(pe + pe_app_id, arg1)
-                            sel4.write_u64(pe + pe_tcb, tcb)
-                            sel4.write_u64(pe + pe_vfs_rights, arg2)
-                            sel4.write_u64(pe + pe_waiter_slot, 0)
-                            sel4.write_u64(pe + pe_seq_pid, next_seq_pid)
-                            next_seq_pid = next_seq_pid + 1
-                            rep_st = ipc.status_ok
-                            rep_mr1 = free_pid
+                        if arg1 == ipc.app_id_edit then
+                            elf_ptr = edit_elf
+                        end if
+                        if free_pid <> 0 and elf_ptr <> 0 then
+                            pe := proc_entry(free_pid)
+                            slab := sel4.read_u64(pe + pe_slab_ut)
+                            sel4.write_u64(pe + pe_cslot_cnt, 0)
+                            sel4.write_u64(st + st_active_ut, slab)
+                            sel4.write_u64(st + st_active_pid, free_pid)
+                            tcb := load_elf_manifest(st, elf_ptr, 0, 0, uart_ep, vfs_ep, 0, 0, 0, procmgr_ep, badge_exit_flag | free_pid, badge_fault_flag | free_pid, arg2, true)
+                            sel4.write_u64(st + st_active_ut, ram_ut)
+                            sel4.write_u64(st + st_active_pid, 0)
+                            if tcb <> 0 then
+                                sel4.write_u64(pe + pe_state, proc_state_running)
+                                sel4.write_u64(pe + pe_app_id, arg1)
+                                sel4.write_u64(pe + pe_tcb, tcb)
+                                sel4.write_u64(pe + pe_vfs_rights, arg2)
+                                sel4.write_u64(pe + pe_waiter_slot, 0)
+                                sel4.write_u64(pe + pe_seq_pid, next_seq_pid)
+                                next_seq_pid = next_seq_pid + 1
+                                rep_st = ipc.status_ok
+                                rep_mr1 = free_pid
+                            end if
                         end if
                     end if
                 end if
 
                 if op == ipc.op_wait then
-                    pid_slot := arg1
-                    if pid_slot > 0 and pid_slot <= max_dyn_procs then
-                        pe := proc_entry(pid_slot)
-                        pst := sel4.read_u64(pe + pe_state)
-                        if pst == proc_state_running then
-                            rep_st = ipc.status_would_block
-                        end if
-                        if pst == proc_state_exited then
-                            sel4.write_u64(pe + pe_state, proc_state_free)
-                            rep_st = ipc.status_ok
-                        end if
-                        if pst == proc_state_faulted then
-                            sel4.write_u64(pe + pe_state, proc_state_free)
-                            rep_st = ipc.status_io_err
+                    if is_ro then
+                        rep_st = ipc.status_perm_denied
+                    else
+                        pid_slot := arg1
+                        if pid_slot > 0 and pid_slot <= max_dyn_procs then
+                            pe := proc_entry(pid_slot)
+                            pst := sel4.read_u64(pe + pe_state)
+                            if pst == proc_state_running then
+                                rep_st = ipc.status_would_block
+                            end if
+                            if pst == proc_state_exited then
+                                sel4.write_u64(pe + pe_state, proc_state_free)
+                                rep_st = ipc.status_ok
+                            end if
+                            if pst == proc_state_faulted then
+                                sel4.write_u64(pe + pe_state, proc_state_free)
+                                rep_st = ipc.status_io_err
+                            end if
                         end if
                     end if
                 end if
@@ -706,7 +719,7 @@ public procmgr_run: (st: u64, procmgr_ep: u64, uart_ep: u64, vfs_ep: u64, hello_
                     while s <= max_dyn_procs do
                         pe := proc_entry(s)
                         pst := sel4.read_u64(pe + pe_state)
-                        if pst <> proc_state_free then
+                        if pst <> proc_state_free and (pos + 64) <= ipc.max_inline_bytes then
                             pos = append_str(payload, pos, "  ")
                             pos = append_dec(payload, pos, sel4.read_u64(pe + pe_seq_pid))
                             pos = append_str(payload, pos, "  ")
@@ -736,10 +749,14 @@ public procmgr_run: (st: u64, procmgr_ep: u64, uart_ep: u64, vfs_ep: u64, hello_
                 end if
 
                 if op == ipc.op_reboot then
-                    rep_tag_rb := sel4.msg_info_new(0, 0, 0, 2)
-                    sel4.syscall_raw(sel4.sys_send, rpc_reply_slot, rep_tag_rb, ipc.status_ok, 0, 0, 0, scratch)
-                    ipc.console_write(ipc_buf, uart_ep, "[root] Rebooting system...\n")
-                    return
+                    if is_ro then
+                        rep_st = ipc.status_perm_denied
+                    else
+                        rep_tag_rb := sel4.msg_info_new(0, 0, 0, 2)
+                        sel4.syscall_raw(sel4.sys_send, rpc_reply_slot, rep_tag_rb, ipc.status_ok, 0, 0, 0, scratch)
+                        ipc.console_write(ipc_buf, uart_ep, "[root] Rebooting system...\n")
+                        return
+                    end if
                 end if
 
                 rep_tag := sel4.msg_info_new(0, 0, 0, rep_len)

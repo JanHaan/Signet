@@ -68,6 +68,16 @@ st_is_sdhc: u64 = 24
 st_diag: u64 = 32 -- low 8b = init stage (0..9), bits 8..39 = MBR p0..p3 types
 mbr_buf_off: u64 = 0xA00 -- 512 B temporary MBR buffer inside `ipc_buf`
 
+sd_reset_cmd_dat: () -> none =
+    c1 := sel4.mmio_read_u32(emmc_vaddr + reg_control1)
+    sel4.mmio_write_u32(emmc_vaddr + reg_control1, c1 | u32(0x06000000)) -- SRST_CMD | SRST_DAT
+    mut spins: u64 = 0
+    while spins < poll_limit and (sel4.mmio_read_u32(emmc_vaddr + reg_control1) & u32(0x06000000)) <> u32(0) do
+        spins = spins + 1
+    end while
+    sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, u32(0xFFFFFFFF))
+end sd_reset_cmd_dat
+
 sd_wait_cmd_ready: () -> (ok: bool) =
     mut spins: u64 = 0
     while spins < poll_limit do
@@ -95,6 +105,7 @@ sd_cmd: (cmdtm: u32, arg: u32) -> (ok: bool, resp: u32) =
         irpt := sel4.mmio_read_u32(emmc_vaddr + reg_interrupt)
         if (irpt & int_err_mask) <> u32(0) then
             sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, irpt)
+            sd_reset_cmd_dat()
             return
         end if
         if (irpt & int_cmd_done) <> u32(0) then
@@ -105,6 +116,7 @@ sd_cmd: (cmdtm: u32, arg: u32) -> (ok: bool, resp: u32) =
         end if
         spins = spins + 1
     end while
+    sd_reset_cmd_dat()
 end sd_cmd
 
 sd_set_clock: (div: u32) -> (ok: bool) =
@@ -150,6 +162,7 @@ sd_read_sector: (lba: u64, is_sdhc: bool, dst: u64) -> (ok: bool) =
         irpt := sel4.mmio_read_u32(emmc_vaddr + reg_interrupt)
         if (irpt & int_err_mask) <> u32(0) then
             sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, irpt)
+            sd_reset_cmd_dat()
             return
         end if
         if (irpt & int_read_rdy) <> u32(0) then
@@ -160,6 +173,7 @@ sd_read_sector: (lba: u64, is_sdhc: bool, dst: u64) -> (ok: bool) =
         end if
     end while
     if not rdy then
+        sd_reset_cmd_dat()
         return
     end if
 
@@ -177,6 +191,7 @@ sd_read_sector: (lba: u64, is_sdhc: bool, dst: u64) -> (ok: bool) =
         irpt := sel4.mmio_read_u32(emmc_vaddr + reg_interrupt)
         if (irpt & int_err_mask) <> u32(0) then
             sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, irpt)
+            sd_reset_cmd_dat()
             return
         end if
         if (irpt & int_data_done) <> u32(0) then
@@ -186,6 +201,7 @@ sd_read_sector: (lba: u64, is_sdhc: bool, dst: u64) -> (ok: bool) =
         end if
         spins = spins + 1
     end while
+    sd_reset_cmd_dat()
 end sd_read_sector
 
 sd_write_sector: (lba: u64, is_sdhc: bool, src: u64) -> (ok: bool) =
@@ -207,6 +223,7 @@ sd_write_sector: (lba: u64, is_sdhc: bool, src: u64) -> (ok: bool) =
         irpt := sel4.mmio_read_u32(emmc_vaddr + reg_interrupt)
         if (irpt & int_err_mask) <> u32(0) then
             sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, irpt)
+            sd_reset_cmd_dat()
             return
         end if
         if (irpt & int_write_rdy) <> u32(0) then
@@ -217,6 +234,7 @@ sd_write_sector: (lba: u64, is_sdhc: bool, src: u64) -> (ok: bool) =
         end if
     end while
     if not rdy then
+        sd_reset_cmd_dat()
         return
     end if
 
@@ -232,6 +250,7 @@ sd_write_sector: (lba: u64, is_sdhc: bool, src: u64) -> (ok: bool) =
         irpt := sel4.mmio_read_u32(emmc_vaddr + reg_interrupt)
         if (irpt & int_err_mask) <> u32(0) then
             sel4.mmio_write_u32(emmc_vaddr + reg_interrupt, irpt)
+            sd_reset_cmd_dat()
             return
         end if
         if (irpt & int_data_done) <> u32(0) then
@@ -241,6 +260,7 @@ sd_write_sector: (lba: u64, is_sdhc: bool, src: u64) -> (ok: bool) =
         end if
         spins = spins + 1
     end while
+    sd_reset_cmd_dat()
 end sd_write_sector
 
 sd_init_and_find_partition: (ipc_buf: u64, st: u64) -> none =
@@ -349,17 +369,40 @@ sd_init_and_find_partition: (ipc_buf: u64, st: u64) -> none =
         ptype := sel4.read_u8(ent + 4)
         lba := u64(sel4.read_u8(ent + 8)) | (u64(sel4.read_u8(ent + 9)) << 8) | (u64(sel4.read_u8(ent + 10)) << 16) | (u64(sel4.read_u8(ent + 11)) << 24)
         secs := u64(sel4.read_u8(ent + 12)) | (u64(sel4.read_u8(ent + 13)) << 8) | (u64(sel4.read_u8(ent + 14)) << 16) | (u64(sel4.read_u8(ent + 15)) << 24)
-        if ptype == mbr_signet_type and lba >= 2048 and secs >= 256 then
-            sel4.write_u64(st + st_sd_ready, 1)
-            sel4.write_u64(st + st_base_lba, lba)
-            sel4.write_u64(st + st_max_secs, secs)
-            sel4.write_u64(st + st_diag, 9 | ptypes)
-            if is_sdhc then
-                sel4.write_u64(st + st_is_sdhc, 1)
-            else
-                sel4.write_u64(st + st_is_sdhc, 0)
+        if ptype == mbr_signet_type and lba >= 2048 and secs >= 256 and (lba + secs) <= 0xFFFFFFFF then
+            mut addr_ok: bool = true
+            if not is_sdhc and ((lba + secs) * blk_sector_size) > 0xFFFFFFFF then
+                addr_ok = false
             end if
-            return
+            -- Verify no overlap with any other non-empty MBR partition
+            mut o: u64 = 0
+            while o < 4 and addr_ok do
+                if o <> p then
+                    oent := mbr + 446 + (o * 16)
+                    otype := sel4.read_u8(oent + 4)
+                    olba := u64(sel4.read_u8(oent + 8)) | (u64(sel4.read_u8(oent + 9)) << 8) | (u64(sel4.read_u8(oent + 10)) << 16) | (u64(sel4.read_u8(oent + 11)) << 24)
+                    osecs := u64(sel4.read_u8(oent + 12)) | (u64(sel4.read_u8(oent + 13)) << 8) | (u64(sel4.read_u8(oent + 14)) << 16) | (u64(sel4.read_u8(oent + 15)) << 24)
+                    if otype <> u8(0) and osecs > 0 then
+                        if lba < (olba + osecs) and olba < (lba + secs) then
+                            addr_ok = false
+                        end if
+                    end if
+                end if
+                o = o + 1
+            end while
+            -- Probe final sector of the partition to confirm it lies within card capacity
+            if addr_ok and sd_read_sector(lba + secs - 1, is_sdhc, ipc_buf + ipc.payload_offset) then
+                sel4.write_u64(st + st_sd_ready, 1)
+                sel4.write_u64(st + st_base_lba, lba)
+                sel4.write_u64(st + st_max_secs, secs)
+                sel4.write_u64(st + st_diag, 9 | ptypes)
+                if is_sdhc then
+                    sel4.write_u64(st + st_is_sdhc, 1)
+                else
+                    sel4.write_u64(st + st_is_sdhc, 0)
+                end if
+                return
+            end if
         end if
         p = p + 1
     end while
@@ -382,6 +425,10 @@ blk_io_sector: (st: u64, sector: u64, is_write: bool, buf: u64) -> (ok: bool) =
     if sel4.read_u64(st + st_sd_ready) <> 0 then
         lba := sel4.read_u64(st + st_base_lba) + sector
         is_sdhc := sel4.read_u64(st + st_is_sdhc) <> 0
+        if lba > 0xFFFFFFFF or (not is_sdhc and (lba * blk_sector_size) > 0xFFFFFFFF) then
+            ok = false
+            return
+        end if
         if is_write then
             ok = sd_write_sector(lba, is_sdhc, buf)
         else
@@ -510,6 +557,7 @@ public app_main: (ipc_buf: u64) -> none =
                     rep_mr1 = 1
                 else
                     mut free_slot: u64 = 4
+                    mut used_slots: u64 = 0
                     mut max_end: u64 = 2048
                     mut has_gpt: bool = false
                     mut p: u64 = 0
@@ -526,20 +574,25 @@ public app_main: (ipc_buf: u64) -> none =
                                 free_slot = p
                             end if
                         else
+                            used_slots = used_slots + 1
                             if lba + secs > max_end then
                                 max_end = lba + secs
                             end if
                         end if
                         p = p + 1
                     end while
-                    if has_gpt or free_slot == 4 then
+                    if has_gpt or free_slot == 4 or used_slots == 0 then
                         rep_st = ipc.status_io_err
-                        rep_mr1 = 2 -- GPT disk or no free MBR slot
+                        rep_mr1 = 2 -- GPT disk, superfloppy (no partitions), or no free MBR slot
                     else
                         new_lba := ((max_end + 2047) / 2048) * 2048
                         new_secs: u64 = 32768 -- 16 MiB
+                        mut range_ok: bool = (new_lba + new_secs) <= 0xFFFFFFFF
+                        if range_ok and not is_sdhc and ((new_lba + new_secs) * blk_sector_size) > 0xFFFFFFFF then
+                            range_ok = false
+                        end if
                         -- Verify the SD card has readable space at the end of the new partition
-                        if not sd_read_sector(new_lba + new_secs - 1, is_sdhc, payload) then
+                        if not range_ok or not sd_read_sector(new_lba + new_secs - 1, is_sdhc, payload) then
                             rep_st = ipc.status_io_err
                             rep_mr1 = 3 -- no unallocated space after existing partitions
                             rep_mr2 = max_end
