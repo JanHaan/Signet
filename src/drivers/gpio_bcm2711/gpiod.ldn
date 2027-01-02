@@ -83,7 +83,9 @@ public app_main: (ipc_buf: u64) -> none =
     sel4.mmio_write_u32(gpio_vaddr + reg_pup_pdn0, (pup0 & u32(0x0FFFFFFF)) | u32(0x40000000))
     sel4.dsb_sy()
 
-    -- Configure GPIO 42 (ACT LED) as output
+    -- Configure GPIO 2/3 -> ALT0 (BSC1 I2C1 SDA/SCL) and GPIO 42 (ACT LED) -> output
+    gpio_set_func(2, u32(4))
+    gpio_set_func(3, u32(4))
     gpio_set_func(pin_act_led, u32(1))
 
     sel4.syscall_raw(sel4.sys_recv, cap_ep, 0, 0, 0, 0, 0, scratch)

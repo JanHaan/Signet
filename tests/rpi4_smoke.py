@@ -164,6 +164,7 @@ def main() -> int:
         expect_in(out, "blkd.elf", "caps")
         expect_in(out, "fbd.elf", "caps")
         expect_in(out, "netd.elf", "caps")
+        expect_in(out, "i2cd.elf", "caps")
 
         out = sess.send_cmd("sysinfo")
         expect_in(out, "Board rev:", "sysinfo")
@@ -186,6 +187,10 @@ def main() -> int:
         out = sess.send_cmd("net")
         expect_in(out, "GENET v5 Gigabit Ethernet", "net")
         expect_in(out, "full-duplex", "net link")
+        expect_in(out, "(DHCP)", "net dhcp")
+
+        out = sess.send_cmd("i2c-scan")
+        expect_in(out, "BCM2711 I2C1 (0xFE804000, 100 kHz)", "i2c-scan")
 
         out = sess.send_cmd("write rpi4_test.txt hello_bcm2711")
         expect_in(out, "ok", "write")

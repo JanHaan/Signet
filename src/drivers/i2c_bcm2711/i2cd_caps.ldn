@@ -1,0 +1,11 @@
+-- Declarative `.signet.caps` manifest for `i2cd.elf` (BCM2711 BSC1 I2C Bus).
+--   slot 1 = SERVICE_EP (receive-only endpoint for I2C requests)
+link(symbol: "signet_caps_manifest")
+public signet_caps_manifest: [8]u32 = [
+    0x434E4753, 1, 1, 0,
+    1, 6, 1, 0
+]
+
+public main: () -> (code: i32) =
+    code = 0
+end main

@@ -52,6 +52,7 @@ public st_rng_ep: u64 = 160
 public st_sysinfo_ep: u64 = 168
 public st_gpio_ep: u64 = 176
 public st_net_ep: u64 = 184
+public st_i2c_ep: u64 = 192
 
 pool_off_cslots: u64 = 0x000
 pool_off_pid_cslots: u64 = 0x400
@@ -394,6 +395,12 @@ public load_elf_manifest: (st: u64, elf_base: u64, service_ep: u64, irq_cap: u64
                             ep := sel4.read_u64(st + st_net_ep)
                             if ep <> 0 then
                                 check_err("mint_net", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ep, sel4.cspace_depth_root, sel4.rights_call, 0))
+                            end if
+                        end if
+                        if cap_id == ipc.cap_id_i2c then
+                            ep := sel4.read_u64(st + st_i2c_ep)
+                            if ep <> 0 then
+                                check_err("mint_i2c", sel4.cnode_mint(ipc_buf, cnode_cap, cslot, child_cnode_bits, sel4.cap_init_cnode, ep, sel4.cspace_depth_root, sel4.rights_call, 0))
                             end if
                         end if
                     end if

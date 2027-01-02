@@ -8,10 +8,11 @@
 --   slot 7  = RNG     (`rngd`, hardware TRNG)
 --   slot 8  = SYSINFO (`fbd`, VideoCore Mailbox telemetry)
 --   slot 9  = GPIO    (`gpiod`, safe GPIO & ACT-LED)
---   slot 10 = NET     (`netd`, Gigabit Ethernet)
+--   slot 10 = NET     (`netd`, Gigabit Ethernet + DHCP/UDP/TFTP)
+--   slot 11 = I2C     (`i2cd`, BSC1 I2C1 bus)
 link(symbol: "signet_caps_manifest")
-public signet_caps_manifest: [44]u32 = [
-    0x434E4753, 1, 10, 0,
+public signet_caps_manifest: [48]u32 = [
+    0x434E4753, 1, 11, 0,
     1,  1, 3, 0,
     2,  2, 3, 0,
     3,  2, 1, 0,
@@ -21,7 +22,8 @@ public signet_caps_manifest: [44]u32 = [
     7, 12, 3, 0,
     8, 13, 3, 0,
     9, 14, 3, 0,
-   10, 15, 3, 0
+   10, 15, 3, 0,
+   11, 16, 3, 0
 ]
 
 public main: () -> (code: i32) =

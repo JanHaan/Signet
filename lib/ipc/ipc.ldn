@@ -181,6 +181,9 @@ public cap_id_gpio: u64 = 14
 --- `.signet.caps` capability ID for the isolated Ethernet / network driver (`netd`).
 public cap_id_net: u64 = 15
 
+--- `.signet.caps` capability ID for the isolated I2C bus driver (`i2cd`).
+public cap_id_i2c: u64 = 16
+
 --- `.signet.caps` capability ID for a driver's IRQ notification (`rights_read`).
 public cap_id_irq_ntfn: u64 = 10
 

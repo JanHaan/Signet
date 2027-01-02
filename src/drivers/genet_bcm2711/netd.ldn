@@ -8,11 +8,13 @@
 --    - `0x32010000`: 4 KiB config page populated by `board.ldn` (`dma_paddr`, `mac_lo`, `mac_hi`, `ip_be`)
 --    - Bound to GIC SPI 157 (IRQ 189) for 0% idle-CPU RX wakeup.
 --
---  Speaks Ethernet II + ARP (responder & client) + IPv4 + ICMP Echo (responder & `ping`).
+--  Speaks Ethernet II + ARP + IPv4 + ICMP Echo + UDP (Echo port 7, DHCP client, TFTP-GET).
 --  IPC Protocol (`cap_ep = 1`):
 --    - `op_stat`:                    returns formatted GENET v5 status & packet counters
+--    - `op_read(arg1 = fname_len)`:  TFTP-GET `<filename>` from DHCP/TFTP server (`siaddr:69`)
 --    - `op_write(arg1 = 0, ip_be)`:  ARP-resolve + ICMP Echo `ping` to `ip_be`; returns `(status_ok, ttl, polls)`
 --    - `op_write(arg1 = 1, ip_be)`:  set local IPv4 address to `ip_be`
+--    - `op_write(arg1 = 2, 0)`:      run DHCP Discover/Offer/Request/Ack to auto-configure IPv4 + TFTP server
 import signet/lib/sel4
 import signet/lib/ipc
 
@@ -84,6 +86,23 @@ st_ping_got: u64 = 120
 st_ping_ttl: u64 = 128
 st_ping_want_ip: u64 = 136
 st_ping_want_seq: u64 = 144
+st_tftp_ip: u64 = 152
+st_gw_ip: u64 = 160
+st_dhcp_state: u64 = 168 -- 0=idle, 1=discovering, 2=offered, 3=requesting, 4=bound
+st_dhcp_xid: u64 = 176
+st_dhcp_offer_ip: u64 = 184
+st_dhcp_srv_id: u64 = 192
+st_dhcp_siaddr: u64 = 200
+st_udp_rx: u64 = 208
+st_udp_echoes: u64 = 216
+st_tftp_sport: u64 = 224
+st_tftp_want: u64 = 232
+st_tftp_got: u64 = 240 -- 0=waiting, 1=ok, 2=err
+st_tftp_len: u64 = 248
+
+-- Scratch buffers inside `cfg_vaddr` (`0x32010000`, 4 KiB page)
+udp_build_off: u64 = 0x200 -- 512 B scratch for building DHCP/TFTP UDP payloads
+tftp_rx_off: u64 = 0x600   -- 512 B staging buffer for received TFTP DATA block
 
 read_be16: (addr_p: u64) -> (v: u64) =
     v = (u64(sel4.read_u8(addr_p)) << 8) | u64(sel4.read_u8(addr_p + 1))
@@ -260,6 +279,119 @@ send_icmp_echo: (st: u64, dst_ip: u64, dst_mac_lo: u64, dst_mac_hi: u64, seq: u6
     _ = genet_tx_frame(st, 58)
 end send_icmp_echo
 
+send_udp_frame: (st: u64, dst_mac_lo: u64, dst_mac_hi: u64, src_ip: u64, dst_ip: u64, src_port: u64, dst_port: u64, pay_buf: u64, pay_len: u64) -> none =
+    if pay_len > 1400 then
+        return
+    end if
+    tx := tx_buf_for_next(st)
+    mac_lo := sel4.read_u64(st + st_mac_lo)
+    mac_hi := sel4.read_u64(st + st_mac_hi)
+
+    -- Ethernet header (14 B)
+    mut i: u64 = 0
+    while i < 6 do
+        if dst_ip == 0xFFFFFFFF then
+            sel4.write_u8(tx + i, u8(0xFF))
+        else
+            sel4.write_u8(tx + i, mac_byte(dst_mac_lo, dst_mac_hi, i))
+        end if
+        sel4.write_u8(tx + 6 + i, mac_byte(mac_lo, mac_hi, i))
+        i = i + 1
+    end while
+    write_be16(tx + 12, 0x0800)
+
+    -- IPv4 header (20 B)
+    ip := tx + 14
+    udp_len := 8 + pay_len
+    sel4.write_u8(ip + 0, u8(0x45))
+    sel4.write_u8(ip + 1, u8(0))
+    write_be16(ip + 2, 20 + udp_len)
+    write_be16(ip + 4, 0x5347)
+    write_be16(ip + 6, 0x4000)
+    sel4.write_u8(ip + 8, u8(64))
+    sel4.write_u8(ip + 9, u8(17)) -- UDP
+    write_be16(ip + 10, 0)
+    write_be32(ip + 12, src_ip)
+    write_be32(ip + 16, dst_ip)
+    write_be16(ip + 10, ip_checksum(ip, 20))
+
+    -- UDP header (8 B, checksum 0 = optional in IPv4)
+    udp := tx + 34
+    write_be16(udp + 0, src_port)
+    write_be16(udp + 2, dst_port)
+    write_be16(udp + 4, udp_len)
+    write_be16(udp + 6, 0)
+
+    i = 0
+    while i < pay_len do
+        sel4.write_u8(tx + 42 + i, sel4.read_u8(pay_buf + i))
+        i = i + 1
+    end while
+    _ = genet_tx_frame(st, 42 + pay_len)
+end send_udp_frame
+
+send_dhcp_packet: (st: u64, is_request: bool) -> none =
+    buf := cfg_vaddr + udp_build_off
+    mut i: u64 = 0
+    while i < 300 do
+        sel4.write_u8(buf + i, u8(0))
+        i = i + 1
+    end while
+    mac_lo := sel4.read_u64(st + st_mac_lo)
+    mac_hi := sel4.read_u64(st + st_mac_hi)
+    xid := sel4.read_u64(st + st_dhcp_xid)
+
+    sel4.write_u8(buf + 0, u8(1)) -- BOOTREQUEST
+    sel4.write_u8(buf + 1, u8(1)) -- Ethernet
+    sel4.write_u8(buf + 2, u8(6)) -- HLEN
+    write_be32(buf + 4, xid)
+    write_be16(buf + 10, 0x8000)  -- Broadcast flag
+    i = 0
+    while i < 6 do
+        sel4.write_u8(buf + 28 + i, mac_byte(mac_lo, mac_hi, i))
+        i = i + 1
+    end while
+    write_be32(buf + 236, 0x63825363) -- DHCP magic cookie
+
+    mut opt: u64 = 240
+    -- Option 53: DHCP Message Type (1=DISCOVER, 3=REQUEST)
+    sel4.write_u8(buf + opt + 0, u8(53))
+    sel4.write_u8(buf + opt + 1, u8(1))
+    if is_request then
+        sel4.write_u8(buf + opt + 2, u8(3))
+    else
+        sel4.write_u8(buf + opt + 2, u8(1))
+    end if
+    opt = opt + 3
+
+    if is_request then
+        -- Option 50: Requested IP Address
+        sel4.write_u8(buf + opt + 0, u8(50))
+        sel4.write_u8(buf + opt + 1, u8(4))
+        write_be32(buf + opt + 2, sel4.read_u64(st + st_dhcp_offer_ip))
+        opt = opt + 6
+        -- Option 54: Server Identifier
+        srv := sel4.read_u64(st + st_dhcp_srv_id)
+        if srv <> 0 then
+            sel4.write_u8(buf + opt + 0, u8(54))
+            sel4.write_u8(buf + opt + 1, u8(4))
+            write_be32(buf + opt + 2, srv)
+            opt = opt + 6
+        end if
+    end if
+
+    -- Option 55: Parameter Request List (1=subnet, 3=router, 6=dns)
+    sel4.write_u8(buf + opt + 0, u8(55))
+    sel4.write_u8(buf + opt + 1, u8(3))
+    sel4.write_u8(buf + opt + 2, u8(1))
+    sel4.write_u8(buf + opt + 3, u8(3))
+    sel4.write_u8(buf + opt + 4, u8(6))
+    opt = opt + 5
+
+    sel4.write_u8(buf + opt, u8(255)) -- End
+    send_udp_frame(st, 0, 0, 0, 0xFFFFFFFF, 68, 67, buf, 300)
+end send_dhcp_packet
+
 handle_rx_frame: (st: u64, rx: u64, flen: u64) -> none =
     if flen < 42 then
         return
@@ -329,6 +461,115 @@ handle_rx_frame: (st: u64, rx: u64, flen: u64) -> none =
         proto := sel4.read_u8(ip + 9)
         src_ip := read_be32(ip + 12)
         dst_ip := read_be32(ip + 16)
+
+        -- UDP (proto 17): Echo port 7, DHCP client port 68, TFTP-GET reply
+        if proto == u8(17) then
+            udp := ip + ihl
+            src_port := read_be16(udp + 0)
+            dst_port := read_be16(udp + 2)
+            udp_len := read_be16(udp + 4)
+            if udp_len < 8 or (14 + ihl + udp_len) > flen then
+                return
+            end if
+            upay := udp + 8
+            upay_len := udp_len - 8
+            sel4.write_u64(st + st_udp_rx, sel4.read_u64(st + st_udp_rx) + 1)
+            src_mac_lo := u64(sel4.read_u8(rx + 6)) | (u64(sel4.read_u8(rx + 7)) << 8) | (u64(sel4.read_u8(rx + 8)) << 16) | (u64(sel4.read_u8(rx + 9)) << 24)
+            src_mac_hi := u64(sel4.read_u8(rx + 10)) | (u64(sel4.read_u8(rx + 11)) << 8)
+
+            -- 1. UDP Echo server on port 7
+            if dst_port == 7 and dst_ip == my_ip then
+                send_udp_frame(st, src_mac_lo, src_mac_hi, my_ip, src_ip, 7, src_port, upay, upay_len)
+                sel4.write_u64(st + st_udp_echoes, sel4.read_u64(st + st_udp_echoes) + 1)
+                return
+            end if
+
+            -- 2. DHCP reply (67 -> 68)
+            if dst_port == 68 and src_port == 67 and upay_len >= 244 then
+                if sel4.read_u8(upay + 0) == u8(2) and read_be32(upay + 4) == sel4.read_u64(st + st_dhcp_xid) and read_be32(upay + 236) == 0x63825363 then
+                    yiaddr := read_be32(upay + 16)
+                    siaddr := read_be32(upay + 20)
+                    mut mtype: u64 = 0
+                    mut srv_id: u64 = src_ip
+                    mut gw_ip: u64 = 0
+                    mut oi: u64 = 240
+                    while oi < upay_len do
+                        code := sel4.read_u8(upay + oi)
+                        if code == u8(255) then
+                            oi = upay_len
+                        elsif code == u8(0) then
+                            oi = oi + 1
+                        else
+                            if oi + 1 >= upay_len then
+                                oi = upay_len
+                            else
+                                olen := u64(sel4.read_u8(upay + oi + 1))
+                                if oi + 2 + olen > upay_len then
+                                    oi = upay_len
+                                else
+                                    if code == u8(53) and olen >= 1 then
+                                        mtype = u64(sel4.read_u8(upay + oi + 2))
+                                    elsif code == u8(54) and olen == 4 then
+                                        srv_id = read_be32(upay + oi + 2)
+                                    elsif code == u8(3) and olen >= 4 then
+                                        gw_ip = read_be32(upay + oi + 2)
+                                    end if
+                                    oi = oi + 2 + olen
+                                end if
+                            end if
+                        end if
+                    end while
+                    dstate := sel4.read_u64(st + st_dhcp_state)
+                    if mtype == 2 and dstate == 1 and yiaddr <> 0 then
+                        sel4.write_u64(st + st_dhcp_offer_ip, yiaddr)
+                        sel4.write_u64(st + st_dhcp_srv_id, srv_id)
+                        sel4.write_u64(st + st_dhcp_siaddr, siaddr)
+                        sel4.write_u64(st + st_dhcp_state, 2)
+                    elsif mtype == 5 and dstate == 3 and yiaddr <> 0 then
+                        sel4.write_u64(st + st_ip_be, yiaddr)
+                        if siaddr <> 0 then
+                            sel4.write_u64(st + st_tftp_ip, siaddr)
+                        else
+                            sel4.write_u64(st + st_tftp_ip, srv_id)
+                        end if
+                        sel4.write_u64(st + st_gw_ip, gw_ip)
+                        sel4.write_u64(st + st_arp_ip, src_ip)
+                        sel4.write_u64(st + st_arp_mac_lo, src_mac_lo)
+                        sel4.write_u64(st + st_arp_mac_hi, src_mac_hi)
+                        sel4.write_u64(st + st_dhcp_state, 4)
+                    end if
+                end if
+                return
+            end if
+
+            -- 3. TFTP DATA / ERROR reply
+            if sel4.read_u64(st + st_tftp_want) <> 0 and dst_port == sel4.read_u64(st + st_tftp_sport) and upay_len >= 4 then
+                top := read_be16(upay + 0)
+                if top == 3 and read_be16(upay + 2) == 1 then
+                    mut dlen := upay_len - 4
+                    if dlen > 512 then
+                        dlen = 512
+                    end if
+                    dst_buf := cfg_vaddr + tftp_rx_off
+                    mut bi: u64 = 0
+                    while bi < dlen do
+                        sel4.write_u8(dst_buf + bi, sel4.read_u8(upay + 4 + bi))
+                        bi = bi + 1
+                    end while
+                    -- Send TFTP ACK (opcode 4, block 1)
+                    ack := cfg_vaddr + udp_build_off
+                    write_be16(ack + 0, 4)
+                    write_be16(ack + 2, 1)
+                    send_udp_frame(st, src_mac_lo, src_mac_hi, my_ip, src_ip, dst_port, src_port, ack, 4)
+                    sel4.write_u64(st + st_tftp_len, dlen)
+                    sel4.write_u64(st + st_tftp_got, 1)
+                elsif top == 5 then
+                    sel4.write_u64(st + st_tftp_got, 2)
+                end if
+            end if
+            return
+        end if
+
         if proto <> u8(1) or dst_ip <> my_ip then
             return
         end if
@@ -423,6 +664,14 @@ genet_init: (st: u64) -> none =
     sel4.write_u64(st + st_icmp_replies, 0)
     sel4.write_u64(st + st_ping_seq, 0)
     sel4.write_u64(st + st_arp_ip, 0)
+    sel4.write_u64(st + st_tftp_ip, 0x0A2A0001) -- 10.42.0.1 fallback; updated by DHCP
+    sel4.write_u64(st + st_gw_ip, 0)
+    sel4.write_u64(st + st_dhcp_state, 0)
+    sel4.write_u64(st + st_dhcp_xid, 0x53474E54)
+    sel4.write_u64(st + st_udp_rx, 0)
+    sel4.write_u64(st + st_udp_echoes, 0)
+    sel4.write_u64(st + st_tftp_sport, 49152)
+    sel4.write_u64(st + st_tftp_want, 0)
 
     -- 1. Disable DMA & mask interrupts
     sel4.mmio_write_u32(genet_vaddr + rdma_ctrl, u32(0))
@@ -616,17 +865,120 @@ format_net_stat: (st: u64, dst: u64) -> (len: u64) =
     end while
     p = append_str(dst, p, "\n  IPv4 addr:   ")
     p = append_ipv4(dst, p, sel4.read_u64(st + st_ip_be))
+    if sel4.read_u64(st + st_dhcp_state) == 4 then
+        p = append_str(dst, p, " (DHCP)\n  TFTP server: ")
+    else
+        p = append_str(dst, p, " (static)\n  TFTP server: ")
+    end if
+    p = append_ipv4(dst, p, sel4.read_u64(st + st_tftp_ip))
     p = append_str(dst, p, "\n  RX packets:  ")
     p = append_dec(dst, p, sel4.read_u64(st + st_rx_pkts))
     p = append_str(dst, p, "\n  TX packets:  ")
     p = append_dec(dst, p, sel4.read_u64(st + st_tx_pkts))
-    p = append_str(dst, p, "\n  ARP replies: ")
+    p = append_str(dst, p, "\n  ARP/ICMP/UDP:")
     p = append_dec(dst, p, sel4.read_u64(st + st_arp_replies))
-    p = append_str(dst, p, "\n  ICMP replies:")
+    p = append_str(dst, p, " / ")
     p = append_dec(dst, p, sel4.read_u64(st + st_icmp_replies))
-    p = append_str(dst, p, "\n")
+    p = append_str(dst, p, " / ")
+    p = append_dec(dst, p, sel4.read_u64(st + st_udp_echoes))
+    p = append_str(dst, p, " echoes\n")
     len = p
 end format_net_stat
+
+do_dhcp: (st: u64) -> (ok: bool) =
+    ok = false
+    xid := (sel4.read_u64(st + st_dhcp_xid) + 1) & 0xFFFFFFFF
+    sel4.write_u64(st + st_dhcp_xid, xid)
+    sel4.write_u64(st + st_dhcp_state, 1)
+    send_dhcp_packet(st, false) -- DISCOVER
+    mut tries: u64 = 0
+    while tries < 400000 and sel4.read_u64(st + st_dhcp_state) == 1 do
+        genet_drain_rx(st)
+        tries = tries + 1
+    end while
+    if sel4.read_u64(st + st_dhcp_state) <> 2 then
+        sel4.write_u64(st + st_dhcp_state, 0)
+        return
+    end if
+    sel4.write_u64(st + st_dhcp_state, 3)
+    send_dhcp_packet(st, true) -- REQUEST
+    tries = 0
+    while tries < 400000 and sel4.read_u64(st + st_dhcp_state) == 3 do
+        genet_drain_rx(st)
+        tries = tries + 1
+    end while
+    if sel4.read_u64(st + st_dhcp_state) == 4 then
+        ok = true
+    else
+        sel4.write_u64(st + st_dhcp_state, 0)
+    end if
+end do_dhcp
+
+do_tftp_get: (st: u64, fname_buf: u64, fname_len: u64, out_buf: u64) -> (ok: bool, out_len: u64) =
+    ok = false
+    out_len = 0
+    if fname_len == 0 or fname_len > 120 then
+        return
+    end if
+    srv_ip := sel4.read_u64(st + st_tftp_ip)
+    if sel4.read_u64(st + st_arp_ip) <> srv_ip then
+        send_arp_request(st, srv_ip)
+        mut tries: u64 = 0
+        while tries < 200000 and sel4.read_u64(st + st_arp_ip) <> srv_ip do
+            genet_drain_rx(st)
+            tries = tries + 1
+        end while
+        if sel4.read_u64(st + st_arp_ip) <> srv_ip then
+            return
+        end if
+    end if
+
+    -- Build TFTP RRQ: [0, 1] + filename + [0] + "octet" + [0]
+    req := cfg_vaddr + udp_build_off
+    write_be16(req + 0, 1) -- RRQ
+    mut pos: u64 = 2
+    mut i: u64 = 0
+    while i < fname_len do
+        sel4.write_u8(req + pos, sel4.read_u8(fname_buf + i))
+        pos = pos + 1
+        i = i + 1
+    end while
+    sel4.write_u8(req + pos, u8(0))
+    pos = pos + 1
+    sel4.write_u8(req + pos + 0, u8(111)) -- 'o'
+    sel4.write_u8(req + pos + 1, u8(99))  -- 'c'
+    sel4.write_u8(req + pos + 2, u8(116)) -- 't'
+    sel4.write_u8(req + pos + 3, u8(101)) -- 'e'
+    sel4.write_u8(req + pos + 4, u8(116)) -- 't'
+    sel4.write_u8(req + pos + 5, u8(0))
+    pos = pos + 6
+
+    sport := 49152 + ((sel4.read_u64(st + st_tftp_sport) + 1) & 0x3FF)
+    sel4.write_u64(st + st_tftp_sport, sport)
+    sel4.write_u64(st + st_tftp_got, 0)
+    sel4.write_u64(st + st_tftp_len, 0)
+    sel4.write_u64(st + st_tftp_want, 1)
+
+    send_udp_frame(st, sel4.read_u64(st + st_arp_mac_lo), sel4.read_u64(st + st_arp_mac_hi), sel4.read_u64(st + st_ip_be), srv_ip, sport, 69, req, pos)
+
+    mut tries: u64 = 0
+    while tries < 400000 and sel4.read_u64(st + st_tftp_got) == 0 do
+        genet_drain_rx(st)
+        tries = tries + 1
+    end while
+    sel4.write_u64(st + st_tftp_want, 0)
+    if sel4.read_u64(st + st_tftp_got) == 1 then
+        dlen := sel4.read_u64(st + st_tftp_len)
+        src := cfg_vaddr + tftp_rx_off
+        mut ci: u64 = 0
+        while ci < dlen do
+            sel4.write_u8(out_buf + ci, sel4.read_u8(src + ci))
+            ci = ci + 1
+        end while
+        out_len = dlen
+        ok = true
+    end if
+end do_tftp_get
 
 do_ping: (st: u64, target_ip: u64) -> (ok: bool, ttl: u64, polls: u64) =
     ok = false
@@ -669,6 +1021,7 @@ public app_main: (ipc_buf: u64) -> none =
     st := ipc_buf + 0x900
 
     genet_init(st)
+    _ = do_dhcp(st)
     _ = sel4.irq_handler_ack(ipc_buf, cap_irq)
 
     mut has_reply: bool = false
@@ -709,6 +1062,17 @@ public app_main: (ipc_buf: u64) -> none =
                 rep_len = ipc.inline_msg_len(slen)
             end if
 
+            if op == ipc.op_read then
+                (ok: tok, out_len: tlen) := do_tftp_get(st, ipc_buf + ipc.payload_offset, arg1, ipc_buf + ipc.payload_offset)
+                if tok then
+                    rep_st = ipc.status_ok
+                    rep_mr1 = tlen
+                    rep_len = ipc.inline_msg_len(tlen)
+                else
+                    rep_st = ipc.status_io_err
+                end if
+            end if
+
             if op == ipc.op_write then
                 if arg1 == 0 then
                     (ok: pok, ttl: pttl, polls: ppolls) := do_ping(st, arg2)
@@ -723,7 +1087,17 @@ public app_main: (ipc_buf: u64) -> none =
                 elsif arg1 == 1 then
                     sel4.write_u64(st + st_ip_be, arg2)
                     sel4.write_u64(st + st_arp_ip, 0)
+                    sel4.write_u64(st + st_dhcp_state, 0)
                     rep_st = ipc.status_ok
+                elsif arg1 == 2 then
+                    if do_dhcp(st) then
+                        rep_st = ipc.status_ok
+                        rep_mr1 = sel4.read_u64(st + st_ip_be)
+                        rep_mr2 = sel4.read_u64(st + st_tftp_ip)
+                        rep_len = 3
+                    else
+                        rep_st = ipc.status_io_err
+                    end if
                 end if
             end if
 

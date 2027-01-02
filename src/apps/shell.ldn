@@ -31,6 +31,7 @@ cap_rng: u64 = 7
 cap_sysinfo: u64 = 8
 cap_gpio: u64 = 9
 cap_net: u64 = 10
+cap_i2c: u64 = 11
 
 -- Per-process buffer offsets inside the 4 KiB IPC page
 off_reply_tmp: u64 = 0xA00
@@ -736,6 +737,9 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
         ipc.console_write(ipc_buf, cap_console, "  gpio <read|set> ...     read/set safe BCM2711 GPIO pin (gpiod)\n")
         ipc.console_write(ipc_buf, cap_console, "  net [ip <a.b.c.d>]      show GENET v5 Ethernet status or set IPv4\n")
         ipc.console_write(ipc_buf, cap_console, "  ping <a.b.c.d>          ARP + ICMP Echo ping via netd\n")
+        ipc.console_write(ipc_buf, cap_console, "  dhcp                    renew IPv4 + TFTP server via DHCP\n")
+        ipc.console_write(ipc_buf, cap_console, "  tftp-get <file>         fetch file over UDP/TFTP from boot server\n")
+        ipc.console_write(ipc_buf, cap_console, "  i2c-scan                scan BCM2711 I2C1 bus (0x08..0x77)\n")
         ipc.console_write(ipc_buf, cap_console, "  host-ls                 list live host directory via 9pd (/host)\n")
         ipc.console_write(ipc_buf, cap_console, "  host-cat <file>         read live host file via 9pd (/host)\n")
         ipc.console_write(ipc_buf, cap_console, "  reboot                  clean hardware reboot (RPi4 PM / PSCI / x86 CF9)\n")
@@ -932,6 +936,55 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
             end if
         else
             ipc.console_write(ipc_buf, cap_console, "netd not available on this board\n")
+        end if
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "dhcp") then
+        tag := sel4.msg_info_new(0, 0, 0, 3)
+        sel4.syscall_raw(sel4.sys_call, cap_net, tag, ipc.op_write, 2, 0, 0, scratch)
+        if sel4.msg_info_label(sel4.read_u64(scratch + 8)) == 0 then
+            if sel4.read_u64(scratch + 16) == ipc.status_ok then
+                ipc.console_write(ipc_buf, cap_console, "dhcp bound ok (run 'net' to inspect IPv4/TFTP)\n")
+            else
+                ipc.console_write(ipc_buf, cap_console, "dhcp failed (no server response)\n")
+            end if
+        else
+            ipc.console_write(ipc_buf, cap_console, "netd not available on this board\n")
+        end if
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "tftp-get ") then
+        flen := line_len - 9
+        payload := ipc_buf + ipc.payload_offset
+        mut fi: u64 = 0
+        while fi < flen and fi < 120 do
+            sel4.write_u8(payload + fi, sel4.read_u8(line_buf + 9 + fi))
+            fi = fi + 1
+        end while
+        tag := sel4.msg_info_new(0, 0, 0, ipc.inline_msg_len(fi))
+        sel4.syscall_raw(sel4.sys_call, cap_net, tag, ipc.op_read, fi, 0, 0, scratch)
+        if sel4.msg_info_label(sel4.read_u64(scratch + 8)) == 0 then
+            if sel4.read_u64(scratch + 16) == ipc.status_ok then
+                print_ipc_payload(ipc_buf, sel4.read_u64(scratch + 24))
+                ipc.console_write(ipc_buf, cap_console, "\n")
+            else
+                ipc.console_write(ipc_buf, cap_console, "tftp-get error (not found or timeout)\n")
+            end if
+        else
+            ipc.console_write(ipc_buf, cap_console, "netd not available on this board\n")
+        end if
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "i2c-scan") then
+        tag := sel4.msg_info_new(0, 0, 0, 1)
+        sel4.syscall_raw(sel4.sys_call, cap_i2c, tag, ipc.op_list, 0, 0, 0, scratch)
+        if sel4.msg_info_label(sel4.read_u64(scratch + 8)) == 0 and sel4.read_u64(scratch + 16) == ipc.status_ok then
+            print_ipc_payload(ipc_buf, sel4.read_u64(scratch + 24))
+        else
+            ipc.console_write(ipc_buf, cap_console, "i2cd not available on this board\n")
         end if
         return
     end if
