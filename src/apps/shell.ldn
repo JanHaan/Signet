@@ -734,6 +734,8 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
         ipc.console_write(ipc_buf, cap_console, "  sysinfo                 BCM2711 Mailbox board/MAC/clock/temp telemetry\n")
         ipc.console_write(ipc_buf, cap_console, "  led <on|off>            toggle Pi 4B green ACT LED (gpiod)\n")
         ipc.console_write(ipc_buf, cap_console, "  gpio <read|set> ...     read/set safe BCM2711 GPIO pin (gpiod)\n")
+        ipc.console_write(ipc_buf, cap_console, "  net [ip <a.b.c.d>]      show GENET v5 Ethernet status or set IPv4\n")
+        ipc.console_write(ipc_buf, cap_console, "  ping <a.b.c.d>          ARP + ICMP Echo ping via netd\n")
         ipc.console_write(ipc_buf, cap_console, "  host-ls                 list live host directory via 9pd (/host)\n")
         ipc.console_write(ipc_buf, cap_console, "  host-cat <file>         read live host file via 9pd (/host)\n")
         ipc.console_write(ipc_buf, cap_console, "  reboot                  clean hardware reboot (RPi4 PM / PSCI / x86 CF9)\n")
@@ -865,6 +867,71 @@ dispatch_command: (ipc_buf: u64, line_buf: u64, line_len: u64) -> none =
         sel4.syscall_raw(sel4.sys_call, cap_procmgr, tag, ipc.op_caps, 0, 0, 0, scratch)
         if sel4.read_u64(scratch + 16) == ipc.status_ok then
             print_ipc_payload(ipc_buf, sel4.read_u64(scratch + 24))
+        end if
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "net ip ") then
+        mut ip: u64 = 0
+        mut oct: u64 = 0
+        mut ni: u64 = 7
+        while ni < line_len do
+            c := sel4.read_u8(line_buf + ni)
+            if c == u8(46) then
+                ip = (ip << 8) | (oct & 0xFF)
+                oct = 0
+            elsif c >= ascii_zero and c <= ascii_nine then
+                oct = (oct * 10) + u64(c - ascii_zero)
+            end if
+            ni = ni + 1
+        end while
+        ip = (ip << 8) | (oct & 0xFF)
+        tag := sel4.msg_info_new(0, 0, 0, 3)
+        sel4.syscall_raw(sel4.sys_call, cap_net, tag, ipc.op_write, 1, ip, 0, scratch)
+        if sel4.msg_info_label(sel4.read_u64(scratch + 8)) == 0 and sel4.read_u64(scratch + 16) == ipc.status_ok then
+            ipc.console_write(ipc_buf, cap_console, "net ip updated\n")
+        else
+            ipc.console_write(ipc_buf, cap_console, "netd not available on this board\n")
+        end if
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "net") then
+        tag := sel4.msg_info_new(0, 0, 0, 1)
+        sel4.syscall_raw(sel4.sys_call, cap_net, tag, ipc.op_stat, 0, 0, 0, scratch)
+        if sel4.msg_info_label(sel4.read_u64(scratch + 8)) == 0 and sel4.read_u64(scratch + 16) == ipc.status_ok then
+            print_ipc_payload(ipc_buf, sel4.read_u64(scratch + 24))
+        else
+            ipc.console_write(ipc_buf, cap_console, "netd not available on this board\n")
+        end if
+        return
+    end if
+
+    if ipc.buf_starts_with(line_buf, line_len, "ping ") then
+        mut ip: u64 = 0
+        mut oct: u64 = 0
+        mut ni: u64 = 5
+        while ni < line_len do
+            c := sel4.read_u8(line_buf + ni)
+            if c == u8(46) then
+                ip = (ip << 8) | (oct & 0xFF)
+                oct = 0
+            elsif c >= ascii_zero and c <= ascii_nine then
+                oct = (oct * 10) + u64(c - ascii_zero)
+            end if
+            ni = ni + 1
+        end while
+        ip = (ip << 8) | (oct & 0xFF)
+        tag := sel4.msg_info_new(0, 0, 0, 3)
+        sel4.syscall_raw(sel4.sys_call, cap_net, tag, ipc.op_write, 0, ip, 0, scratch)
+        if sel4.msg_info_label(sel4.read_u64(scratch + 8)) == 0 then
+            if sel4.read_u64(scratch + 16) == ipc.status_ok then
+                ipc.console_write(ipc_buf, cap_console, "ping reply ok (ICMP Echo Reply received)\n")
+            else
+                ipc.console_write(ipc_buf, cap_console, "ping timeout (no ARP/ICMP reply)\n")
+            end if
+        else
+            ipc.console_write(ipc_buf, cap_console, "netd not available on this board\n")
         end if
         return
     end if

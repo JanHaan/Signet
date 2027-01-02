@@ -15,7 +15,7 @@ set(KernelPrinting ON CACHE BOOL "" FORCE)
 set(KernelVerificationBuild OFF CACHE BOOL "" FORCE)
 
 set(SIGNET_CC "${CROSS_COMPILER_PREFIX}gcc")
-set(SIGNET_OBJCOPY "${CROSS_COMPILER_PREFIX}objcopy")
+find_program(SIGNET_OBJCOPY NAMES "${CROSS_COMPILER_PREFIX}objcopy" objcopy REQUIRED)
 
 if(SIGNET_ARCH STREQUAL "aarch64")
     if(SIGNET_BOARD STREQUAL "")
@@ -150,13 +150,15 @@ elseif(SIGNET_BOARD STREQUAL "rpi4")
     add_signet_app(fbd    "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/rpi_fb")
     add_signet_app(rngd   "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/rng200_bcm2711")
     add_signet_app(gpiod  "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/gpio_bcm2711")
-    set(BOARD_INITRD_FILES uartd.elf blkd.elf fbd.elf rngd.elf gpiod.elf)
+    add_signet_app(netd   "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/genet_bcm2711")
+    set(BOARD_INITRD_FILES uartd.elf blkd.elf fbd.elf rngd.elf gpiod.elf netd.elf)
     set(BOARD_INITRD_DEPS
         "${CMAKE_CURRENT_BINARY_DIR}/uartd.elf"
         "${CMAKE_CURRENT_BINARY_DIR}/blkd.elf"
         "${CMAKE_CURRENT_BINARY_DIR}/fbd.elf"
         "${CMAKE_CURRENT_BINARY_DIR}/rngd.elf"
         "${CMAKE_CURRENT_BINARY_DIR}/gpiod.elf"
+        "${CMAKE_CURRENT_BINARY_DIR}/netd.elf"
     )
 elseif(SIGNET_BOARD STREQUAL "pc99")
     add_signet_app(uartd  "${CMAKE_CURRENT_SOURCE_DIR}/src/drivers/uart16550")

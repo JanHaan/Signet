@@ -9,6 +9,15 @@ import signet/lib/ipc
 import signet/lib/tar
 import signet/lib/rootcore
 
+genet_paddr: u64 = 0xFD580000
+genet_vaddr: u64 = 0x31000000
+genet_pages: u64 = 16
+genet_irq: u64 = 189 -- GIC SPI 157 (32 + 0x9D)
+genet_irq_badge: u64 = 0x800
+net_dma_pages: u64 = 16 -- 64 KiB (16 RX + 16 TX x 2048 B)
+net_cfg_vaddr: u64 = 0x32010000
+net_default_ip_be: u64 = 0x0A2A003D -- 10.42.0.61
+
 gpio_paddr: u64 = 0xFE200000
 gpio_vaddr: u64 = 0x31000000
 rng_paddr: u64 = 0xFE104000
@@ -166,6 +175,45 @@ alloc_dma_for_vspace: (st: u64, bi: u64, target_vspace: u64) -> (dma_paddr: u64)
     end while
 end alloc_dma_for_vspace
 
+-- Allocate 16 contiguous uncached 4 KiB DMA pages (64 KiB) from an unused RAM
+-- untyped < 1 GiB for `netd.elf` RX/TX rings.
+alloc_net_dma_for_vspace: (st: u64, bi: u64, target_vspace: u64) -> (dma_paddr: u64) =
+    ipc_buf := sel4.read_u64(st + rootcore.st_ipc_buf)
+    main_ut := sel4.read_u64(st + rootcore.st_ram_untyped)
+    used_dma_ut := sel4.read_u64(st + rootcore.st_dma_used_ut)
+    ut_start := sel4.read_u64(bi + rootcore.bi_off_untyped_start)
+    ut_end := sel4.read_u64(bi + rootcore.bi_off_untyped_end)
+    ut_count := ut_end - ut_start
+    ut_list := bi + rootcore.bi_off_untyped_list
+    dma_paddr = 0
+    mut i: u64 = 0
+    while i < ut_count do
+        ut_cap := ut_start + i
+        desc := ut_list + (i * rootcore.bi_untyped_desc_size)
+        paddr := sel4.read_u64(desc)
+        if sel4.read_u8(desc + 9) == 0 and ut_cap <> main_ut and ut_cap > used_dma_ut and paddr < 0x3B000000 and u64(sel4.read_u8(desc + 8)) >= 16 then
+            mut p: u64 = 0
+            mut ok_all: bool = true
+            while p < net_dma_pages and ok_all do
+                frame := rootcore.alloc_slot(st)
+                if sel4.untyped_retype(ipc_buf, ut_cap, sel4.obj_small_page, sel4.obj_small_page_bits, sel4.cap_init_cnode, 0, 0, frame, 1) == sel4.no_error then
+                    rootcore.zero_frame(st, frame)
+                    rootcore.check_err("net_dma_map", rootcore.map_page_attr(st, target_vspace, frame, dma_vaddr + (p * sel4.page_size), sel4.rights_rw, sel4.vm_attr_device))
+                    p = p + 1
+                else
+                    ok_all = false
+                end if
+            end while
+            if ok_all then
+                sel4.write_u64(st + rootcore.st_dma_used_ut, ut_cap)
+                dma_paddr = paddr
+                return
+            end if
+        end if
+        i = i + 1
+    end while
+end alloc_net_dma_for_vspace
+
 public boot_drivers: (st: u64, bi: u64, tar_start: u64, tar_end: u64, uart_ep: u64, blk_ep: u64, ninep_ep: u64, sring_caps_buf: u64) -> (base_active: u64, first_seq_pid: u64) =
     _ = ninep_ep
     ipc_buf := sel4.read_u64(st + rootcore.st_ipc_buf)
@@ -175,15 +223,30 @@ public boot_drivers: (st: u64, bi: u64, tar_start: u64, tar_end: u64, uart_ep: u
     fbd_elf := tar.find(tar_start, tar_end, "fbd.elf")
     rngd_elf := tar.find(tar_start, tar_end, "rngd.elf")
     gpiod_elf := tar.find(tar_start, tar_end, "gpiod.elf")
+    netd_elf := tar.find(tar_start, tar_end, "netd.elf")
 
     -- Map BCM2711 MMIO pages in strictly ascending physical address order so
-    -- peripherals sharing a single device untyped (`0xFE000000..`) retype cleanly:
+    -- peripherals sharing a single device untyped retype cleanly:
+    --   0. `0xFD580000` GENET v5 Ethernet -> `netd.elf` (16 pages, IRQ 189)
     --   1. `0xFE00B000` VideoCore Mailbox -> `fbd.elf` (HDMI + sysinfo telemetry)
     --   2. `0xFE100000` PM Watchdog       -> `root` (hardware `reboot`)
     --   3. `0xFE104000` RNG200 TRNG       -> `rngd.elf`
     --   4. `0xFE200000` GPIO              -> `gpiod.elf` (GPIO 14/15 ALT0 + ACT LED + safe pins)
     --   5. `0xFE201000` PL011 UART0       -> `uartd.elf`
     --   6. `0xFE340000` EMMC2 SDHCI 3.0   -> `blkd.elf`
+
+    -- Pre-load `netd.elf` (suspended) and map `0xFD580000` (16 pages) + GIC SPI 157 (IRQ 189)
+    net_ep := rootcore.alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
+    sel4.write_u64(st + rootcore.st_net_ep, net_ep)
+    net_irq := rootcore.alloc_slot(st)
+    rootcore.check_err("irq_get_genet", sel4.irq_control_get(ipc_buf, genet_irq, sel4.cap_init_cnode, net_irq, sel4.cspace_depth_root))
+    net_ntfn := rootcore.alloc_object(st, sel4.obj_notification, sel4.obj_notification_bits)
+    net_ntfn_badged := rootcore.alloc_slot(st)
+    rootcore.check_err("mint_net_ntfn", sel4.cnode_mint(ipc_buf, sel4.cap_init_cnode, net_ntfn_badged, sel4.cspace_depth_root, sel4.cap_init_cnode, net_ntfn, sel4.cspace_depth_root, sel4.rights_all, genet_irq_badge))
+    rootcore.check_err("irq_set_net", sel4.irq_handler_set_notification(ipc_buf, net_irq, net_ntfn_badged))
+    t_net := rootcore.load_elf_manifest(st, netd_elf, net_ep, net_irq, 0, 0, 0, 0, 0, 0, 0, 0, 0, false)
+    net_vs := sel4.read_u64(st + rootcore.st_last_vspace)
+    net_mmio_ok := map_device_range(st, bi, genet_paddr, genet_pages, net_vs, genet_vaddr)
 
     -- Pre-load `fbd.elf` (suspended) and map `0xFE00B000` first
     fb_ep := rootcore.alloc_object(st, sel4.obj_endpoint, sel4.obj_endpoint_bits)
@@ -305,8 +368,37 @@ public boot_drivers: (st: u64, bi: u64, tar_start: u64, tar_end: u64, uart_ep: u
         ipc.console_write(ipc_buf, uart_ep, "[fbd.elf] skipped (mbox/dma unavailable).\n")
     end if
 
-    base_active = 7
-    first_seq_pid = 8
+    -- 4. Resume BCM2711 GENET v5 Gigabit Ethernet (`netd.elf`) with factory MAC from Mailbox
+    mut mac_lo: u64 = 0x4C32A6DC -- fallback locally-administered/Pi4 OUI if Mailbox unavailable
+    mut mac_hi: u64 = 0x00008C0C
+    if mbox_ok and dma_pa <> 0 then
+        mtag := sel4.msg_info_new(0, 0, 0, 2)
+        sel4.syscall_raw(sel4.sys_call, fb_ep, mtag, ipc.op_stat, 1, 0, 0, scratch)
+        if sel4.read_u64(scratch + 16) == ipc.status_ok then
+            mac_lo = sel4.read_u64(scratch + 24)
+            mac_hi = sel4.read_u64(scratch + 32)
+        end if
+    end if
+    net_dma_pa := alloc_net_dma_for_vspace(st, bi, net_vs)
+    if net_mmio_ok and net_dma_pa <> 0 then
+        cfg_frame := rootcore.alloc_object(st, sel4.obj_small_page, sel4.obj_small_page_bits)
+        rootcore.zero_frame(st, cfg_frame)
+        rootcore.check_err("net_cfg_stage", rootcore.map_page(st, sel4.cap_init_vspace, cfg_frame, rootcore.elf_scratch_vaddr, sel4.rights_rw))
+        sel4.write_u64(rootcore.elf_scratch_vaddr + 0, net_dma_pa)
+        sel4.write_u64(rootcore.elf_scratch_vaddr + 8, mac_lo)
+        sel4.write_u64(rootcore.elf_scratch_vaddr + 16, mac_hi)
+        sel4.write_u64(rootcore.elf_scratch_vaddr + 24, net_default_ip_be)
+        rootcore.check_err("net_cfg_unmap", sel4.page_unmap(ipc_buf, cfg_frame))
+        rootcore.check_err("net_cfg_map", rootcore.map_page(st, net_vs, cfg_frame, net_cfg_vaddr, sel4.rights_rw))
+        rootcore.check_err("bind_net_ntfn", sel4.tcb_bind_notification(ipc_buf, t_net, net_ntfn))
+        rootcore.check_err("resume_netd", sel4.tcb_resume(ipc_buf, t_net))
+        ipc.console_write(ipc_buf, uart_ep, "[netd.elf] isolated BCM2711 GENET v5 Gigabit Ethernet (IRQ 189) online.\n")
+    else
+        ipc.console_write(ipc_buf, uart_ep, "[netd.elf] skipped (GENET MMIO/DMA unavailable).\n")
+    end if
+
+    base_active = 8
+    first_seq_pid = 9
 end boot_drivers
 
 --- Trigger a clean Raspberry Pi 4B hardware reset.
@@ -338,5 +430,5 @@ public ps_banner: () -> (s: []u8) =
 end ps_banner
 
 public caps_header: () -> (s: []u8) =
-    s = "PID  Binary     State    CSpace & Slab (rpi4)\n  1  uartd.elf  running  BCM2711 PL011 0xFE201000 + IRQ 153\n  2  gpiod.elf  running  BCM2711 GPIO 0xFE200000 (ACT-LED, UART protected)\n  3  rngd.elf   running  BCM2711 RNG200 TRNG 0xFE104000\n  4  blkd.elf   running  BCM2711 EMMC2 SDHCI 0xFE340000 + sring\n  5  fbd.elf    running  VideoCore Mailbox 0xFE00B000 (HDMI + telemetry)\n  6  vfsd.elf   running  gefs CoW B-tree + sring + blk_ep\n  7  shell.elf  running  uart, vfs(RW/RO), procmgr, blk, rng, sysinfo, gpio\n"
+    s = "PID  Binary     State    CSpace & Slab (rpi4)\n  1  uartd.elf  running  BCM2711 PL011 0xFE201000 + IRQ 153\n  2  gpiod.elf  running  BCM2711 GPIO 0xFE200000 (ACT-LED, UART protected)\n  3  rngd.elf   running  BCM2711 RNG200 TRNG 0xFE104000\n  4  blkd.elf   running  BCM2711 EMMC2 SDHCI 0xFE340000 + sring\n  5  fbd.elf    running  VideoCore Mailbox 0xFE00B000 (HDMI + telemetry)\n  6  netd.elf   running  BCM2711 GENET v5 0xFD580000 + 64K DMA + IRQ 189\n  7  vfsd.elf   running  gefs CoW B-tree + sring + blk_ep\n  8  shell.elf  running  uart, vfs(RW/RO), procmgr, blk, rng, sysinfo, gpio, net\n"
 end caps_header

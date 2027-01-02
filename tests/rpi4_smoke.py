@@ -159,8 +159,33 @@ def main() -> int:
 
         out = sess.send_cmd("caps")
         expect_in(out, "uartd.elf", "caps")
+        expect_in(out, "gpiod.elf", "caps")
+        expect_in(out, "rngd.elf", "caps")
         expect_in(out, "blkd.elf", "caps")
         expect_in(out, "fbd.elf", "caps")
+        expect_in(out, "netd.elf", "caps")
+
+        out = sess.send_cmd("sysinfo")
+        expect_in(out, "Board rev:", "sysinfo")
+        expect_in(out, "SoC temp:", "sysinfo")
+
+        r1 = sess.send_cmd("rand").strip()
+        r2 = sess.send_cmd("rand").strip()
+        if len(r1) < 32 or len(r2) < 32 or r1 == r2:
+            raise AssertionError(f"[rand] Expected distinct 32-hex-char TRNG outputs, got {r1!r} and {r2!r}")
+
+        out = sess.send_cmd("led on")
+        expect_in(out, "ACT LED (GPIO 42): on", "led on")
+        out = sess.send_cmd("gpio read 42")
+        expect_in(out, "gpio level: 1", "gpio read 42 on")
+        out = sess.send_cmd("led off")
+        expect_in(out, "ACT LED (GPIO 42): off", "led off")
+        out = sess.send_cmd("gpio set 14 0")
+        expect_in(out, "ERR_PERM_DENIED", "gpio protect uart")
+
+        out = sess.send_cmd("net")
+        expect_in(out, "GENET v5 Gigabit Ethernet", "net")
+        expect_in(out, "full-duplex", "net link")
 
         out = sess.send_cmd("write rpi4_test.txt hello_bcm2711")
         expect_in(out, "ok", "write")
