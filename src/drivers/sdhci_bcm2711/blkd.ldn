@@ -65,6 +65,7 @@ st_sd_ready: u64 = 0
 st_base_lba: u64 = 8
 st_max_secs: u64 = 16
 st_is_sdhc: u64 = 24
+st_diag: u64 = 32 -- low 8b = init stage (0..9), bits 8..39 = MBR p0..p3 types
 mbr_buf_off: u64 = 0xA00 -- 512 B temporary MBR buffer inside `ipc_buf`
 
 sd_wait_cmd_ready: () -> (ok: bool) =
@@ -247,6 +248,7 @@ sd_init_and_find_partition: (ipc_buf: u64, st: u64) -> none =
     sel4.write_u64(st + st_base_lba, 0)
     sel4.write_u64(st + st_max_secs, ram_disk_sectors)
     sel4.write_u64(st + st_is_sdhc, 1)
+    sel4.write_u64(st + st_diag, 0)
 
     -- Reset SDHCI host controller (SRST_HC = bit 24)
     sel4.mmio_write_u32(emmc_vaddr + reg_control0, u32(0))
@@ -258,14 +260,16 @@ sd_init_and_find_partition: (ipc_buf: u64, st: u64) -> none =
     if (sel4.mmio_read_u32(emmc_vaddr + reg_control1) & u32(0x01000000)) <> u32(0) then
         return
     end if
+    sel4.write_u64(st + st_diag, 1) -- reset ok
 
     -- Enable 3.3V bus power (SD Bus Power = bit 8, 3.3V = 0x7 << 9) and latch all interrupt status flags
     sel4.mmio_write_u32(emmc_vaddr + reg_control0, u32(0x00000F00))
     sel4.mmio_write_u32(emmc_vaddr + reg_irpt_en, u32(0))
     sel4.mmio_write_u32(emmc_vaddr + reg_irpt_mask, u32(0xFFFFFFFF))
-    if not sd_set_clock(u32(125)) then -- ~400 kHz init clock (100 MHz / (2*125))
+    if not sd_set_clock(u32(250)) then -- ~400 kHz init clock (200 MHz BCM2711 EMMC2 / (2*250))
         return
     end if
+    sel4.write_u64(st + st_diag, 2) -- clock ok
 
     -- CMD0 -> CMD8 -> ACMD41 loop -> CMD2 -> CMD3 -> CMD7 -> CMD16
     (ok: ok0, resp: _r0) := sd_cmd(cmd_go_idle, u32(0))
@@ -273,10 +277,12 @@ sd_init_and_find_partition: (ipc_buf: u64, st: u64) -> none =
     if not ok0 then
         return
     end if
+    sel4.write_u64(st + st_diag, 3) -- CMD0 ok
     (ok: ok8, resp: r8) := sd_cmd(cmd_send_if_cond, u32(0x000001AA))
     if not ok8 or (r8 & u32(0xFFF)) <> u32(0x1AA) then
         return
     end if
+    sel4.write_u64(st + st_diag, 4) -- CMD8 ok
 
     mut ocr: u32 = u32(0)
     mut tries: u64 = 0
@@ -297,6 +303,7 @@ sd_init_and_find_partition: (ipc_buf: u64, st: u64) -> none =
         return
     end if
     is_sdhc := (ocr & u32(0x40000000)) <> u32(0)
+    sel4.write_u64(st + st_diag, 5) -- ACMD41 ok
 
     (ok: ok2, resp: _r2) := sd_cmd(cmd_all_send_cid, u32(0))
     _ = _r2
@@ -318,16 +325,24 @@ sd_init_and_find_partition: (ipc_buf: u64, st: u64) -> none =
     if not ok16 then
         return
     end if
-    _ = sd_set_clock(u32(2)) -- ~25 MHz operational clock
+    _ = sd_set_clock(u32(4)) -- ~25 MHz operational clock (200 MHz / (2*4))
+    sel4.write_u64(st + st_diag, 6) -- card selected + 25 MHz ok
 
     -- Read MBR sector 0 and look for a dedicated Signet partition (type `0xDA`)
     mbr := ipc_buf + mbr_buf_off
     if not sd_read_sector(0, is_sdhc, mbr) then
         return
     end if
+    sel4.write_u64(st + st_diag, 7) -- MBR read ok
     if sel4.read_u8(mbr + 510) <> u8(0x55) or sel4.read_u8(mbr + 511) <> u8(0xAA) then
         return
     end if
+    p0 := u64(sel4.read_u8(mbr + 446 + 4))
+    p1 := u64(sel4.read_u8(mbr + 446 + 16 + 4))
+    p2 := u64(sel4.read_u8(mbr + 446 + 32 + 4))
+    p3 := u64(sel4.read_u8(mbr + 446 + 48 + 4))
+    ptypes := (p0 << 8) | (p1 << 16) | (p2 << 24) | (p3 << 32)
+    sel4.write_u64(st + st_diag, 8 | ptypes) -- MBR sig 0x55AA valid
     mut p: u64 = 0
     while p < 4 do
         ent := mbr + 446 + (p * 16)
@@ -338,6 +353,7 @@ sd_init_and_find_partition: (ipc_buf: u64, st: u64) -> none =
             sel4.write_u64(st + st_sd_ready, 1)
             sel4.write_u64(st + st_base_lba, lba)
             sel4.write_u64(st + st_max_secs, secs)
+            sel4.write_u64(st + st_diag, 9 | ptypes)
             if is_sdhc then
                 sel4.write_u64(st + st_is_sdhc, 1)
             else
@@ -401,6 +417,7 @@ public app_main: (ipc_buf: u64) -> none =
         mut rep_st: u64 = ipc.status_invalid_op
         mut rep_mr1: u64 = 0
         mut rep_mr2: u64 = 0
+        mut rep_mr3: u64 = 0
         mut rep_len: u64 = 2
 
         if op == ipc.op_sring_kick then
@@ -477,11 +494,12 @@ public app_main: (ipc_buf: u64) -> none =
             rep_st = ipc.status_ok
             rep_mr1 = stat_kind_device
             rep_mr2 = sel4.read_u64(st + st_sd_ready) -- 1 = SD card 0xDA partition, 0 = RAM fallback
-            rep_len = 3
+            rep_mr3 = sel4.read_u64(st + st_diag)
+            rep_len = 4
         end if
 
         rep_tag := sel4.msg_info_new(0, 0, 0, rep_len)
-        sel4.syscall_raw(sel4.sys_reply_recv, cap_ep, rep_tag, rep_st, rep_mr1, rep_mr2, 0, scratch)
+        sel4.syscall_raw(sel4.sys_reply_recv, cap_ep, rep_tag, rep_st, rep_mr1, rep_mr2, rep_mr3, scratch)
     end while
 end app_main
 
